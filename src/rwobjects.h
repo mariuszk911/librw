@@ -629,6 +629,11 @@ struct Atomic
 	ObjPipeline *pipeline;
 	RenderCB renderCB;
 
+	// MINI backend CPU-lighting cache (unused by other backends): the lit
+	// colours depend on this atomic's LTM, so the cache must be per-atomic.
+	uint32 litStamp;	// light-state+LTM hash in litColors (0 = none)
+	RGBA  *litColors;	// cached lit colours, geo->numVertices entries, or nil
+
 	World *world;
 	ObjectWithFrame::Sync originalSync;
 

@@ -19,6 +19,7 @@
 #include "gl/rwwdgl.h"
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
+#include "mini/rwmini.h"
 
 #define PLUGIN_ID ID_SKIN
 
@@ -120,6 +121,10 @@ readSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 
 	if(geometry->instData){
 		// TODO: function pointers
+#ifdef RW_MINI
+		assert(0 && "unsupported native skin platform");
+		return nil;
+#else
 		if(geometry->instData->platform == PLATFORM_PS2)
 			return ps2::readNativeSkin(stream, len, object, offset);
 		else if(geometry->instData->platform == PLATFORM_WDGL)
@@ -130,6 +135,7 @@ readSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 			assert(0 && "unsupported native skin platform");
 			return nil;
 		}
+#endif
 	}
 
 	stream->read8(header, 4);  // numBones, numUsedBones,
@@ -179,6 +185,10 @@ writeSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 	Geometry *geometry = (Geometry*)object;
 
 	if(geometry->instData){
+#ifdef RW_MINI
+		assert(0 && "unsupported native skin platform");
+		return nil;
+#else
 		if(geometry->instData->platform == PLATFORM_PS2)
 			return ps2::writeNativeSkin(stream, len, object, offset);
 		else if(geometry->instData->platform == PLATFORM_WDGL)
@@ -189,6 +199,7 @@ writeSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 			assert(0 && "unsupported native skin platform");
 			return nil;
 		}
+#endif
 	}
 
 	Skin *skin = *PLUGINOFFSET(Skin*, object, offset);
@@ -225,6 +236,10 @@ getSizeSkin(void *object, int32 offset, int32)
 	Geometry *geometry = (Geometry*)object;
 
 	if(geometry->instData){
+#ifdef RW_MINI
+		assert(0 && "unsupported native skin platform");
+		return -1;
+#else
 		if(geometry->instData->platform == PLATFORM_PS2)
 			return ps2::getSizeNativeSkin(object, offset);
 		if(geometry->instData->platform == PLATFORM_WDGL)
@@ -236,6 +251,7 @@ getSizeSkin(void *object, int32 offset, int32)
 		if(geometry->instData->platform == PLATFORM_D3D9)
 			return -1;
 		assert(0 && "unsupported native skin platform");
+#endif
 	}
 
 	Skin *skin = *PLUGINOFFSET(Skin*, object, offset);
@@ -367,12 +383,16 @@ registerSkinPlugin(void)
 {
 	Driver::registerPlugin(PLATFORM_NULL, 0, ID_SKIN,
 	                       skinOpen, skinClose);
+#ifdef RW_MINI
+	mini::initSkin();
+#else
 	ps2::initSkin();
 	xbox::initSkin();
 	d3d8::initSkin();
 	d3d9::initSkin();
 	wdgl::initSkin();
 	gl3::initSkin();
+#endif
 
 	int32 o;
 	o = Geometry::registerPlugin(sizeof(Skin*), ID_SKIN,

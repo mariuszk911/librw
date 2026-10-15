@@ -17,6 +17,7 @@
 #include "d3d/rwd3d9.h"
 #include "gl/rwgl3.h"
 #include "gl/rwwdgl.h"
+#include "mini/rwmini.h"
 
 #define PLUGIN_ID 0
 
@@ -229,13 +230,19 @@ Engine::init(MemoryFunctions *memfuncs)
 	Clump::numAllocated = 0;
 	World::numAllocated = 0;
 
-	// driver plugin attach
+	// driver plugin attach.
+	// AmigaOS builds compile only the mini backend, so the others must not be
+	// referenced (the default desktop builds register every compiled backend).
+#ifdef RW_MINI
+	mini::registerPlatformPlugins();
+#else
 	ps2::registerPlatformPlugins();
 	xbox::registerPlatformPlugins();
 	d3d8::registerPlatformPlugins();
 	d3d9::registerPlatformPlugins();
 	wdgl::registerPlatformPlugins();
 	gl3::registerPlatformPlugins();
+#endif
 
 	Engine::state = Initialized;
 	return 1;
@@ -254,7 +261,13 @@ Engine::open(EngineOpenParams *p)
 	engine = (Engine*)rwNew(Engine::s_plglist.size, MEMDUR_GLOBAL);
 	engine->currentCamera = nil;
 	engine->currentWorld = nil;
+#ifdef RW_MINI
+	// Route RW file access through the host (the target volume may be a
+	// case-sensitive host directory; the default host open is stdio fopen).
+	engine->filefuncs.rwfopen = (void *(*)(const char*, const char*))rwminiHostFopen;
+#else
 	engine->filefuncs.rwfopen = (void *(*)(const char*, const char*))fopen;
+#endif
 	engine->filefuncs.rwfclose = (int (*)(void*))fclose;
 	engine->filefuncs.rwfseek = (int (*)(void*, long, int))fseek;
 	engine->filefuncs.rwftell = (long (*)(void*))ftell;
@@ -268,6 +281,8 @@ Engine::open(EngineOpenParams *p)
 	engine->device = ps2::renderdevice;
 #elif RW_GL3
 	engine->device = gl3::renderdevice;
+#elif RW_MINI
+	engine->device = mini::renderdevice;
 #elif RW_D3D9
 	engine->device = d3d::renderdevice;
 #else
@@ -337,7 +352,9 @@ Engine::term(void)
 
 	// This has to be reset because it won't be opened again otherwise
 	// TODO: maybe reset more stuff here?
+#ifndef RW_MINI
 	d3d::nativeRasterOffset = 0;
+#endif
 
 	Engine::state = Dead;
 }

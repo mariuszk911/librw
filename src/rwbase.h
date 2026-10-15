@@ -40,6 +40,13 @@
 #define RW_OPENGL
 #endif
 
+// AmigaOS fixed-function MiniGL (minigl.library / PiStorm3D). MiniGL is an
+// OpenGL 1.x subset but must NOT set RW_OPENGL: that macro gates librw's
+// gl3/glad/shader headers. RWDEVICE switches the shared code to `mini`.
+#ifdef RW_MINI
+#define RWDEVICE mini
+#endif
+
 namespace rw {
 
 #ifdef RW_PS2
@@ -543,6 +550,7 @@ enum Platform
 
 	PLATFORM_WDGL = 11,	// WarDrum OpenGL
 	PLATFORM_GL3  = 12,	// my GL3 implementation
+	PLATFORM_MINI = 13,	// AmigaOS fixed-function MiniGL (minigl.library)
 
 	NUM_PLATFORMS,
 
@@ -616,6 +624,7 @@ enum PluginID
 	ID_RASTERD3D9    = MAKEPLUGINID(VEND_RASTER, PLATFORM_D3D9),
 	ID_RASTERWDGL    = MAKEPLUGINID(VEND_RASTER, PLATFORM_WDGL),
 	ID_RASTERGL3     = MAKEPLUGINID(VEND_RASTER, PLATFORM_GL3),
+	ID_RASTERMINI    = MAKEPLUGINID(VEND_RASTER, PLATFORM_MINI),
 
 	// anything driver/device related (only as allocation tag)
 	ID_DRIVER        = MAKEPLUGINID(VEND_DRIVER, 0)

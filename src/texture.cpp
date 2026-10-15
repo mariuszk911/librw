@@ -17,6 +17,7 @@
 #include "d3d/rwd3d9.h"
 #include "d3d/rwd3dimpl.h"
 #include "gl/rwgl3.h"
+#include "mini/rwmini.h"
 
 #define PLUGIN_ID 0
 
@@ -471,6 +472,12 @@ Texture::streamReadNative(Stream *stream)
 	}
 	uint32 platform = stream->readU32();
 	stream->seek(-16);
+#ifdef RW_MINI
+	// MINI's reader validates the platform itself and handles both MINI-native
+	// TXDs and the GTA D3D8/D3D9 native blobs the original assets use; reVC then
+	// converts the resulting raster to the current platform.
+	return mini::readNativeTexture(stream);
+#else
 	if(platform == FOURCC_PS2)
 		return ps2::readNativeTexture(stream);
 	if(platform == PLATFORM_D3D8)
@@ -483,11 +490,18 @@ Texture::streamReadNative(Stream *stream)
 		return gl3::readNativeTexture(stream);
 	assert(0 && "unsupported platform");
 	return nil;
+#endif
 }
 
 void
 Texture::streamWriteNative(Stream *stream)
 {
+#ifdef RW_MINI
+	if(this->raster->platform == PLATFORM_MINI)
+		mini::writeNativeTexture(this, stream);
+	else
+		assert(0 && "unsupported platform");
+#else
 	if(this->raster->platform == PLATFORM_PS2)
 		ps2::writeNativeTexture(this, stream);
 	else if(this->raster->platform == PLATFORM_D3D8)
@@ -500,11 +514,18 @@ Texture::streamWriteNative(Stream *stream)
 		gl3::writeNativeTexture(this, stream);
 	else
 		assert(0 && "unsupported platform");
+#endif
 }
 
 uint32
 Texture::streamGetSizeNative(void)
 {
+#ifdef RW_MINI
+	if(this->raster->platform == PLATFORM_MINI)
+		return mini::getSizeNativeTexture(this);
+	assert(0 && "unsupported platform");
+	return 0;
+#else
 	if(this->raster->platform == PLATFORM_PS2)
 		return ps2::getSizeNativeTexture(this);
 	if(this->raster->platform == PLATFORM_D3D8)
@@ -517,6 +538,7 @@ Texture::streamGetSizeNative(void)
 		return gl3::getSizeNativeTexture(this);
 	assert(0 && "unsupported platform");
 	return 0;
+#endif
 }
 
 

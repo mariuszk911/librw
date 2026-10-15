@@ -430,6 +430,8 @@ Atomic::create(void)
 	atomic->inClump.init();
 	atomic->pipeline = nil;
 	atomic->renderCB = Atomic::defaultRenderCB;
+	atomic->litStamp = 0;
+	atomic->litColors = nil;
 	atomic->object.object.flags = Atomic::COLLISIONTEST | Atomic::RENDER;
 	// TODO: interpolator
 
@@ -465,6 +467,8 @@ void
 Atomic::destroy(void)
 {
 	s_plglist.destruct(this);
+	if(this->litColors)
+		rwFree(this->litColors);
 	if(this->geometry)
 		this->geometry->destroy();
 	assert(this->clump == nil);
@@ -477,6 +481,12 @@ Atomic::destroy(void)
 void
 Atomic::setGeometry(Geometry *geo, uint32 flags)
 {
+	// Cached lit colours are sized/derived from the old geometry.
+	if(this->litColors){
+		rwFree(this->litColors);
+		this->litColors = nil;
+	}
+	this->litStamp = 0;
 	if(this->geometry)
 		this->geometry->destroy();
 	if(geo)

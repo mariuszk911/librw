@@ -19,6 +19,7 @@
 #include "gl/rwwdgl.h"
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
+#include "mini/rwmini.h"
 
 #define PLUGIN_ID ID_MATFX
 
@@ -613,12 +614,16 @@ registerMatFXPlugin(void)
 {
 	Driver::registerPlugin(PLATFORM_NULL, 0, ID_MATFX,
 	                       matfxOpen, matfxClose);
+#ifdef RW_MINI
+	mini::initMatFX();
+#else
 	ps2::initMatFX();
 	xbox::initMatFX();
 	d3d8::initMatFX();
 	d3d9::initMatFX();
 	wdgl::initMatFX();
 	gl3::initMatFX();
+#endif
 
 	matFXGlobals.atomicOffset =
 	Atomic::registerPlugin(sizeof(int32), ID_MATFX,

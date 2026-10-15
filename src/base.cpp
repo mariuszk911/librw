@@ -31,6 +31,8 @@ int32 build = 0xFFFF;
 	int32 platform = PLATFORM_WDGL;
 #elif RW_GL3
 	int32 platform = PLATFORM_GL3;
+#elif RW_MINI
+	int32 platform = PLATFORM_MINI;
 #elif RW_D3D9
 	int32 platform = PLATFORM_D3D9;
 #else
@@ -565,9 +567,15 @@ Matrix::invertGeneral(Matrix *dst, const Matrix *src)
 void
 Matrix::makeRotation(Matrix *dst, const V3d *axis, float32 angle)
 {
-//	V3d v = normalize(*axis);
 	float32 len = dot(*axis, *axis);
-	if(len != 0.0f) len = 1.0f/sqrtf(len);
+	if(len < 1e-12f){
+		// Degenerate/near-zero axis: no meaningful rotation. Return identity
+		// rather than normalising a tiny axis (sqrtf of denormals is unreliable
+		// on this libm) or collapsing v=(0,0,0) to a scale-by-cos(theta).
+		*dst = identMat;
+		return;
+	}
+	len = 1.0f/sqrtf(len);
 	V3d v = rw::scale(*axis, len);
 	angle = angle*(float)M_PI/180.0f;
 	float32 s = sinf(angle);
@@ -697,58 +705,65 @@ makePath(char *filename)
 #endif
 }
 
+// These run on big-endian hosts only (rwbase.h compiles them to no-ops
+// elsewhere). Stream::read32/read16 hand them arbitrary, possibly unaligned
+// read buffers, and 68000/010 fault on unaligned word/long access while
+// 040/060 take alignment exceptions, so every access below is byte-wise.
+// On a big-endian host "native" and "little" are both a byte reversal.
+
 void
 memNative32_func(void *data, uint32 size)
 {
-	uint8 *bytes = (uint8*)data;
-	uint32 *words = (uint32*)data;
+	uint8 *b = (uint8*)data;
 	size >>= 2;
 	while(size--){
-		*words++ = (uint32)bytes[0] | (uint32)bytes[1]<<8 |
-			(uint32)bytes[2]<<16 | (uint32)bytes[3]<<24;
-		bytes += 4;
+		uint8 t0 = b[0], t1 = b[1];
+		b[0] = b[3];
+		b[1] = b[2];
+		b[2] = t1;
+		b[3] = t0;
+		b += 4;
 	}
 }
 
 void
 memNative16_func(void *data, uint32 size)
 {
-	uint8 *bytes = (uint8*)data;
-	uint16 *words = (uint16*)data;
+	uint8 *b = (uint8*)data;
 	size >>= 1;
 	while(size--){
-		*words++ = (uint16)bytes[0] | (uint16)bytes[1]<<8;
-		bytes += 2;
+		uint8 t = b[0];
+		b[0] = b[1];
+		b[1] = t;
+		b += 2;
 	}
 }
 
 void
 memLittle32_func(void *data, uint32 size)
 {
-	uint32 w;
-	uint8 *bytes = (uint8*)data;
-	uint32 *words = (uint32*)data;
+	uint8 *b = (uint8*)data;
 	size >>= 2;
 	while(size--){
-		w = *words++;
-		*bytes++ = w;
-		*bytes++ = w >> 8;
-		*bytes++ = w >> 16;
-		*bytes++ = w >> 24;
+		uint8 t0 = b[0], t1 = b[1];
+		b[0] = b[3];
+		b[1] = b[2];
+		b[2] = t1;
+		b[3] = t0;
+		b += 4;
 	}
 }
 
 void
 memLittle16_func(void *data, uint32 size)
 {
-	uint16 w;
-	uint8 *bytes = (uint8*)data;
-	uint16 *words = (uint16*)data;
+	uint8 *b = (uint8*)data;
 	size >>= 1;
 	while(size--){
-		w = *words++;
-		*bytes++ = (uint8)w;
-		*bytes++ = w >> 8;
+		uint8 t = b[0];
+		b[0] = b[1];
+		b[1] = t;
+		b += 2;
 	}
 }
 
