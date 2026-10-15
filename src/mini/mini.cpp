@@ -57,11 +57,11 @@ miniLock(void)
 MiniCaps miniCaps;
 
 // Per-frame render stats (rwministats.h). Collection is off by default: the
-// render passes gate their counters and clock reads on statsEnabled, so the
+// render passes gate their counters and clock reads on miniStatsEnabled, so the
 // shipping path never touches rwminiHostMicros(). showRaster publishes cur into
 // last at the frame boundary.
 MiniStatsAccum miniRenderStats;
-static int statsEnabled;
+int miniStatsEnabled;
 
 // Static caps, resolved at DEVICEINIT from miniCaps and the chosen buffer sizes.
 static unsigned int statsVertexBuf, statsTextureBuf;
@@ -70,16 +70,10 @@ static unsigned int statsVertexBuf, statsTextureBuf;
 // -malign-int, so 15 * 4 bytes and no padding).
 static_assert(sizeof(RwMiniStats) == 60, "RwMiniStats layout changed");
 
-int
-miniStatsActive(void)
-{
-	return statsEnabled;
-}
-
 void
 miniStatsEnable(int on)
 {
-	statsEnabled = on ? 1 : 0;
+	miniStatsEnabled = on ? 1 : 0;
 	miniStatsClearAll(&miniRenderStats);
 }
 
@@ -370,7 +364,7 @@ setTexture(int32 stage, Texture *tex)
 	currentTextureRaster = raster;
 	applyTextureEnable();
 	glBindTexture(GL_TEXTURE_2D, ras->texid);
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.texBinds++;
 
 	uint32 filter = tex->getFilter();
@@ -406,7 +400,7 @@ void
 setRenderState(int32 state, void *pvalue)
 {
 	uint32 value = (uint32)(uintptr)pvalue;
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.stateChanges++;
 	switch(state){
 	case TEXTURERASTER:
@@ -691,7 +685,7 @@ showRaster(Raster *raster, uint32 flags)
 	// Frame boundary: publish the frame just drawn, then clear the per-frame
 	// fields so the next frame accumulates from zero. Single-threaded (the
 	// render thread writes, the game thread reads at frame end), so no locking.
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniStatsPublish(&miniRenderStats);
 	// mglSwitchDisplay() unlocks the hardware and flips; re-lock afterwards so
 	// the next frame / any texture upload stays locked.
@@ -958,10 +952,10 @@ im2DRenderTriangle(void *vertices, int32 numVertices, int32 vert1, int32 vert2, 
 void
 im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 {
-	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
+	unsigned int t0 = miniStatsEnabled ? rwminiHostMicros() : 0;
 	im2DSetXform();
 	im2DSubmit(primType, (Im2DVertex*)vertices, numVertices, nil, 0);
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.im2dUs += rwminiHostMicros() - t0;
 }
 
@@ -970,11 +964,11 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	void *vertices, int32 numVertices,
 	void *indices, int32 numIndices)
 {
-	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
+	unsigned int t0 = miniStatsEnabled ? rwminiHostMicros() : 0;
 	im2DSetXform();
 	im2DSubmit(primType, (Im2DVertex*)vertices, numVertices,
 	           (const uint16*)indices, numIndices);
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.im2dUs += rwminiHostMicros() - t0;
 }
 
@@ -1069,18 +1063,18 @@ im3DRenderPrimitive(PrimitiveType primType)
 {
 	// Never called by the engine (only the indexed variant is); converted for
 	// completeness alongside it.
-	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
+	unsigned int t0 = miniStatsEnabled ? rwminiHostMicros() : 0;
 	im3DSubmit(primType, nil, 0);
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.im3dUs += rwminiHostMicros() - t0;
 }
 
 void
 im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
 {
-	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
+	unsigned int t0 = miniStatsEnabled ? rwminiHostMicros() : 0;
 	im3DSubmit(primType, (const uint16*)indices, numIndices);
-	if(statsEnabled)
+	if(miniStatsEnabled)
 		miniRenderStats.cur.im3dUs += rwminiHostMicros() - t0;
 }
 
@@ -1274,11 +1268,12 @@ initMiniGL(void)
 	// VertexBufferSize/2, so the buffer must be >= 2*maxVertexIndex. 32768
 	// supports meshes up to 16383 vertices (arrayGeometryFits() falls back to
 	// immediate above that). The immediate path only needs the 4096 used before.
-	mglChooseVertexBufferSize(rwminiGetOptions()->vertexArrays ? 32768 : 4096);
-	statsVertexBuf = rwminiGetOptions()->vertexArrays ? 32768u : 4096u;
+	const int vbufSize = rwminiGetOptions()->vertexArrays ? 32768 : 4096;
+	mglChooseVertexBufferSize(vbufSize);
+	statsVertexBuf = (unsigned int)vbufSize;
 	miniLog("mini: vertex array path %s (buffer %d)",
 	        rwminiGetOptions()->vertexArrays ? "ON - client arrays + glDrawElements" : "OFF - immediate mode",
-	        rwminiGetOptions()->vertexArrays ? 32768 : 4096);
+	        vbufSize);
 
 	// MiniGL's texture-OBJECT table is a separate fixed array from the vertex
 	// buffer and defaults to 2048 entries on classic MiniGL; once full,
@@ -1287,9 +1282,10 @@ initMiniGL(void)
 	// deep into a session. GTA VC streams far more TXDs than that over a run, so
 	// raise it well clear of the default. Harmless where the backend already
 	// allocates texture names dynamically (PiStorm3D).
-	mglChooseTextureBufferSize(8192);
-	statsTextureBuf = 8192u;
-	miniLog("mini: texture buffer size 8192");
+	const int texbufSize = 8192;
+	mglChooseTextureBufferSize(texbufSize);
+	statsTextureBuf = (unsigned int)texbufSize;
+	miniLog("mini: texture buffer size %d", texbufSize);
 
 	// mglCreateContext() installs the new context as MiniGLDispatch's current
 	// context (the lowercase gl* wrappers use it implicitly).

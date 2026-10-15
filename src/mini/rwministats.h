@@ -18,26 +18,21 @@
 
 #include "rwminihost.h"
 
+#include <stddef.h>	/* offsetof */
+#include <string.h>	/* memset */
+
 typedef struct MiniStatsAccum {
     RwMiniStats cur;	/* accumulating this frame */
     RwMiniStats last;	/* published at the last frame boundary */
 } MiniStatsAccum;
 
-/* Zero the per-frame fields, preserving the static caps. */
+/* Zero the per-frame fields, preserving the static caps. The per-frame region
+ * is derived from the struct (the caps follow it), so a new per-frame field is
+ * cleared without editing this routine. */
 static inline void
 miniStatsClearFrame(RwMiniStats *s)
 {
-    s->drawUs = 0;
-    s->skinUs = 0;
-    s->im2dUs = 0;
-    s->im3dUs = 0;
-    s->meshes = 0;
-    s->skinMeshes = 0;
-    s->drawCalls = 0;
-    s->texBinds = 0;
-    s->stateChanges = 0;
-    s->chunks = 0;
-    s->verts = 0;
+    memset(s, 0, offsetof(RwMiniStats, maxTextureSize));
 }
 
 /* Publish the in-flight frame: copy `cur` into `last`, then clear cur's

@@ -901,7 +901,7 @@ defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header)
 void
 drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex)
 {
-	int prof = miniStatsActive();
+	int prof = miniStatsEnabled;
 	if(primType == GL_TRIANGLE_STRIP){
 		int32 start = 0;
 		while(start < numIndex){
@@ -990,6 +990,7 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 	const int32 WINDOW = 1024;	// MGL_MAXVERTS (library chunk/lock cap)
 	uint16 *buf;
 	int32 i;
+	int prof = miniStatsEnabled;
 
 	if(numIndex < 3)
 		return;
@@ -1032,16 +1033,29 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 		if(outn == 0){
 			// Single triangle spans more than WINDOW vertices: cannot lock.
 			glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, idx + i);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += 3;
+			}
 			i += 3;
 			continue;
 		}
 		glLockArrays((GLint)wmin, (GLsizei)(wmax - wmin + 1));
 		glDrawElements(GL_TRIANGLES, (GLsizei)outn, GL_UNSIGNED_SHORT, buf);
 		glUnlockArrays();
+		if(prof){
+			miniRenderStats.cur.chunks++;
+			miniRenderStats.cur.verts += (unsigned int)outn;
+		}
 		i = t;
 	}
-	if(i < numIndex)
+	if(i < numIndex){
 		glDrawElements(GL_TRIANGLES, (GLsizei)(numIndex - i), GL_UNSIGNED_SHORT, idx + i);
+		if(prof){
+			miniRenderStats.cur.chunks++;
+			miniRenderStats.cur.verts += (unsigned int)(numIndex - i);
+		}
+	}
 }
 
 // Grow-on-demand scratch for CPU-skinned positions (3 floats/vertex). The skin
@@ -1076,7 +1090,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	bool isPrelit = !!(flags & Geometry::PRELIT);
 	uint32 stride = header->numAttribs ? header->attribDesc[0].stride : 0;
 	uint8 *vb = header->vertexBuffer;
-	int prof = miniStatsActive();
+	int prof = miniStatsEnabled;
 	unsigned int t0 = prof ? rwminiHostMicros() : 0;
 	if(prof)
 		miniRenderStats.cur.meshes++;
@@ -1332,6 +1346,10 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				glVertex3f(p[0], p[1], p[2]);
 			}
 			glEnd();
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
 		}
 		if(prof)
 			miniRenderStats.cur.drawCalls++;
@@ -1396,8 +1414,10 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	uint8 *vb = header->vertexBuffer;
 	Skin *skin = Skin::get(geo);
 	HAnimHierarchy *hier = skin ? Skin::getHierarchy(atomic) : nil;
-	int prof = miniStatsActive();
+	int prof = miniStatsEnabled;
 	unsigned int t0 = prof ? rwminiHostMicros() : 0;
+	if(prof)
+		miniRenderStats.cur.skinMeshes++;
 
 	uint32 posOff = 0, colOff = 0, texOff = 0;
 	bool hasCol = false, hasTex = false;
@@ -1533,10 +1553,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 					drawLockedWindows(idx, (int32)ainst->numIndex);
 				else
 					drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
-				if(prof){
-					miniRenderStats.cur.skinMeshes++;
+				if(prof)
 					miniRenderStats.cur.drawCalls++;
-				}
 				ainst++;
 			}
 
@@ -1599,10 +1617,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				miniRenderStats.cur.verts += (unsigned int)cnt;
 			}
 		}
-		if(prof){
+		if(prof)
 			miniRenderStats.cur.drawCalls++;
-			miniRenderStats.cur.skinMeshes++;
-		}
 		inst++;
 	}
 
@@ -1729,7 +1745,7 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	}
 	V3d *normals = geo->morphTargets[0].normals;
 	bool flipU = MatFX::envMapFlipU;
-	int prof = miniStatsActive();
+	int prof = miniStatsEnabled;
 
 	// Early-out: the MatFX pipeline is also selected for non-ENVMAP effects
 	// (DUAL/UVTRANSFORM), which have nothing for this pass to draw.
