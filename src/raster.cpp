@@ -16,6 +16,8 @@
 //#include "d3d/rwd3d9.h"
 #include "gl/rwgl3.h"
 
+#include "mini/minidecode.h"
+
 #define PLUGIN_ID 0
 
 namespace rw {
@@ -226,126 +228,81 @@ Raster::renderFast(int32 x, int32 y)
 void
 conv_RGBA8888_from_RGBA8888(uint8 *out, uint8 *in)
 {
-	out[0] = in[0];
-	out[1] = in[1];
-	out[2] = in[2];
-	out[3] = in[3];
+	miniConvRGBA8888fromRGBA8888(out, in);
 }
 
 void
 conv_BGRA8888_from_RGBA8888(uint8 *out, uint8 *in)
 {
-	out[2] = in[0];
-	out[1] = in[1];
-	out[0] = in[2];
-	out[3] = in[3];
+	miniConvBGRA8888fromRGBA8888(out, in);
 }
 
 void
 conv_RGBA8888_from_RGB888(uint8 *out, uint8 *in)
 {
-	out[0] = in[0];
-	out[1] = in[1];
-	out[2] = in[2];
-	out[3] = 0xFF;
+	miniConvRGBA8888fromRGB888(out, in);
 }
 
 void
 conv_BGRA8888_from_RGB888(uint8 *out, uint8 *in)
 {
-	out[2] = in[0];
-	out[1] = in[1];
-	out[0] = in[2];
-	out[3] = 0xFF;
+	miniConvBGRA8888fromRGB888(out, in);
 }
 
 void
 conv_RGB888_from_RGB888(uint8 *out, uint8 *in)
 {
-	out[0] = in[0];
-	out[1] = in[1];
-	out[2] = in[2];
+	miniConvRGB888fromRGB888(out, in);
 }
 
 void
 conv_BGR888_from_RGB888(uint8 *out, uint8 *in)
 {
-	out[2] = in[0];
-	out[1] = in[1];
-	out[0] = in[2];
+	miniConvBGR888fromRGB888(out, in);
 }
 
 void
 conv_ARGB1555_from_ARGB1555(uint8 *out, uint8 *in)
 {
-	out[0] = in[0];
-	out[1] = in[1];
+	miniConvARGB1555fromARGB1555(out, in);
 }
 
 void
 conv_ARGB1555_from_RGB555(uint8 *out, uint8 *in)
 {
-	out[0] = in[0];
-	out[1] = in[1] | 0x80;
+	miniConvARGB1555fromRGB555(out, in);
 }
 
 void
 conv_RGBA5551_from_ARGB1555(uint8 *out, uint8 *in)
 {
-	uint32 r, g, b, a;
-	a = (in[1]>>7) & 1;
-	r = (in[1]>>2) & 0x1F;
-	g = (in[1]&3)<<3 | ((in[0]>>5)&7);
-	b = in[0] & 0x1F;
-	out[0] = a | b<<1 | g<<6;
-	out[1] = g>>2 | r<<3;
+	miniConvRGBA5551fromARGB1555(out, in);
 }
 
 void
 conv_ARGB1555_from_RGBA5551(uint8 *out, uint8 *in)
 {
-	uint32 r, g, b, a;
-	a = in[0] & 1;
-	b = (in[0]>>1) & 0x1F;
-	g = (in[1]&7)<<2 | ((in[0]>>6)&3);
-	r = (in[1]>>3) & 0x1F;
-	out[0] = b | g<<5;
-	out[1] = g>>3 | r<<2 | a<<7;
+	miniConvARGB1555fromRGBA5551(out, in);
 }
 
 void
 conv_RGBA8888_from_ARGB1555(uint8 *out, uint8 *in)
 {
-	uint32 r, g, b, a;
-	a = (in[1]>>7) & 1;
-	r = (in[1]>>2) & 0x1F;
-	g = (in[1]&3)<<3 | ((in[0]>>5)&7);
-	b = in[0] & 0x1F;
-	out[0] = r*0xFF/0x1f;
-	out[1] = g*0xFF/0x1f;
-	out[2] = b*0xFF/0x1f;
-	out[3] = a*0xFF;
+	miniConvRGBA8888fromARGB1555(out, in);
 }
 
 void
 conv_ABGR1555_from_ARGB1555(uint8 *out, uint8 *in)
 {
-	uint32 r, b;
-	r = (in[1]>>2) & 0x1F;
-	b = in[0] & 0x1F;
-	out[1] = (in[1]&0x83) | b<<2;
-	out[0] = (in[0]&0xE0) | r;
+	miniConvABGR1555fromARGB1555(out, in);
 }
 
 void
 expandPal4(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int32 w, int32 h)
 {
-	int32 x, y;
-	for(y = 0; y < h; y++)
-		for(x = 0; x < w/2; x++){
-			dst[y*dststride + x*2 + 0] = src[y*srcstride + x] & 0xF;
-			dst[y*dststride + x*2 + 1] = src[y*srcstride + x] >> 4;
-		}
+	// raster.cpp order (even pixel = low nibble); does not match the MINI TXD
+	// path, see mini/minidecode.h. Kept byte-identical via miniExpandPal4Lo.
+	miniExpandPal4Lo(dst, dststride, src, srcstride, w, h);
 }
 void
 compressPal4(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int32 w, int32 h)
@@ -378,10 +335,7 @@ compressPal4_BE(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int3
 void
 copyPal8(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int32 w, int32 h)
 {
-	int32 x, y;
-	for(y = 0; y < h; y++)
-		for(x = 0; x < w; x++)
-			dst[y*dststride + x] = src[y*srcstride + x];
+	miniCopyPal8(dst, dststride, src, srcstride, w, h);
 }
 
 
@@ -391,6 +345,9 @@ copyPal8(uint8 *dst, uint32 dststride, uint8 *src, uint32 srcstride, int32 w, in
 static rw::Raster*
 xbox_to_d3d(rw::Raster *ras)
 {
+#ifdef RW_MINI
+	return nil;
+#else
 	using namespace rw;
 
 	int dxt = 0;
@@ -419,6 +376,7 @@ xbox_to_d3d(rw::Raster *ras)
 	}
 
 	return newras;
+#endif
 }
 
 static rw::Raster*
