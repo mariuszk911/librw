@@ -10,6 +10,8 @@
 #include "rwobjects.h"
 #include "rwengine.h"
 
+#include "mini/minibmp.h"
+
 #define PLUGIN_ID 0
 
 namespace rw {
@@ -22,7 +24,6 @@ struct BMPheader
 	uint16 reserved[2];
 	uint32 offset;
 
-	bool32 read(Stream *stream);
 	void write(Stream *stream);
 };
 
@@ -45,17 +46,6 @@ struct DIBheader
 	uint32 rmask, gmask, bmask, amask;
 };
 
-bool32
-BMPheader::read(Stream *stream)
-{
-	magic = stream->readU16();
-	size = stream->readU32();
-	reserved[0] = stream->readU16();
-	reserved[1] = stream->readU16();
-	offset = stream->readU32();
-	return magic == 0x4D42;
-}
-
 void
 BMPheader::write(Stream *stream)
 {
@@ -70,126 +60,28 @@ BMPheader::write(Stream *stream)
 Image*
 readBMP(const char *filename)
 {
-	ASSERTLITTLE;
 	Image *image;
 	uint32 length;
 	uint8 *data;
-	StreamMemory file;
-	int i, x, y;
-
-	bool32 noalpha;
-	int pad;
+	MiniBMPHeader h;
 
 	data = getFileContents(filename, &length);
 	if(data == nil)
 		return nil;
-	file.open(data, length);
 
-	/* read headers */
-	BMPheader bmp;
-	DIBheader dib;
-	if(!bmp.read(&file))
-		goto lose;
-	file.read8(&dib, sizeof(dib));
-	file.seek(dib.headerSize-sizeof(dib));	// skip the part of the header we're ignoring
-	if(dib.headerSize <= 16){
-		dib.compression = 0;
-		dib.paletteLen = 0;
+	// Header/pixel decode lives in mini/minibmp.h so the little-endian field
+	// reads and the row/palette loop are unit-tested on host + 68k.
+	if(!miniReadBMPHeader(data, length, &h)){
+		rwFree(data);
+		return nil;
 	}
 
-	noalpha = true;
-
-	// Recognize 32 bit formats
-	if(dib.compression == 3){
-		if(dib.rmask != 0xFF0000 ||
-		   dib.gmask != 0x00FF00 ||
-		   dib.bmask != 0x0000FF)
-			goto lose;
-		dib.compression = 0;
-		if(dib.headerSize > 52 && dib.amask == 0xFF000000)
-			noalpha = false;
-	}
-
-	if(dib.compression != 0)
-		goto lose;
-
-	image = Image::create(dib.width, dib.height, dib.depth);
+	image = Image::create(h.width, h.height, h.depth);
 	image->allocate();
+	miniReadBMPPixels(data, length, &h, image->palette, image->pixels);
 
-
-	if(image->palette){
-		int len = 1<<dib.depth;
-		uint8 (*color)[4] = (uint8 (*)[4])image->palette;
-		for(i = 0; i < len; i++){
-			color[i][2] = file.readU8();	// blue
-			color[i][1] = file.readU8();	// green
-			color[i][0] = file.readU8();	// red
-			color[i][3] = file.readU8();	// alpha
-			if(noalpha)
-				color[i][3] = 0xFF;
-		}
-	}
-
-	file.seek(bmp.offset, 0);
-
-	pad = image->width*image->bpp % 4;
-
-	uint8 *px, *line;
-	line = image->pixels + (image->height-1)*image->stride;
-	for(y = 0; y < image->height; y++){
-		px = line;
-		for(x = 0; x < image->width; x++){
-			switch(image->depth){
-			case 4:
-				i = file.readU8();;
-				px[x+0] = (i>>4)&0xF;
-				px[x+1] = i&0xF;
-				x++;
-				break;
-
-			case 8:
-				px[x] = file.readU8();
-				break;
-
-			case 16:
-				// TODO: what format is this even? and what does Image expect?
-				px[x*2 + 0] = file.readU8();
-				px[x*2 + 1] = file.readU8();
-				break;
-
-			case 24:
-				px[x*3 + 2] = file.readU8();
-				px[x*3 + 1] = file.readU8();
-				px[x*3 + 0] = file.readU8();
-				break;
-
-			case 32:
-				px[x*4 + 2] = file.readU8();
-				px[x*4 + 1] = file.readU8();
-				px[x*4 + 0] = file.readU8();
-				px[x*4 + 3] = file.readU8();
-				if(noalpha)
-					px[x*4 + 3] = 0xFF;
-				break;
-
-			default:
-				goto lose;
-			}
-		}
-
-		line -= image->stride;
-		file.seek(pad);
-	}
-
-	
-	file.close();
 	rwFree(data);
 	return image;
-
-lose:
-	file.close();
-	rwFree(data);
-	return nil;
 }
 
 /* can't write alpha */
