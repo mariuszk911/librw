@@ -242,13 +242,10 @@ struct MiniRaster
 
 extern int32 nativeRasterOffset;
 void registerNativeRaster(void);
-void registerNativeTexturePlugin(void);
 
 #define GETMINIRASTEREXT(raster) PLUGINOFFSET(MiniRaster, raster, rw::mini::nativeRasterOffset)
 
 void setTexture(int32 stage, Texture *tex);
-uint32 bindTexture(uint32 texid);
-void flushGlCache(void);
 
 // device callbacks shared with mini.cpp
 void setRenderState(int32 state, void *value);

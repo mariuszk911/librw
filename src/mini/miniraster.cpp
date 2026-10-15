@@ -579,6 +579,36 @@ readNativeTexture(Stream *stream)
 		return nil;
 	}
 
+	// The decoders below read a byte count derived from the declared dimensions,
+	// not from baseSize, so reject a level that cannot hold its own pixels -- a
+	// malformed/truncated TXD would otherwise read past the buffer. DXT also
+	// needs both dimensions to be multiples of 4 or the 4x4 blocks overrun.
+	{
+		uint64 need;
+		if(compression >= 1 && compression <= 5){
+			if((width & 3) || (height & 3)){
+				miniLog("mini: tex %dx%d not DXT-aligned, ignoring",
+				        (int)width, (int)height);
+				tex->destroy();
+				return nil;
+			}
+			// DXT1/2 carry 8 bytes per 4x4 block, DXT3/4/5 carry 16.
+			need = ((compression == 1 || compression == 2) ? (uint64)1 : (uint64)2) *
+			       (uint64)width * (uint64)height / 2;
+		}else if(pallength){
+			need = (format & Raster::PAL4) ? (uint64)width * (uint64)height / 2
+			                               : (uint64)width * (uint64)height;
+		}else{
+			need = (uint64)width * (uint64)height * (uint64)depth / 8;
+		}
+		if((uint64)baseSize < need){
+			miniLog("mini: tex %dx%d level %u bytes < %u needed, ignoring",
+			        (int)width, (int)height, (unsigned)baseSize, (unsigned)need);
+			tex->destroy();
+			return nil;
+		}
+	}
+
 	// Decode the base level into a 32-bit RGBA Image. The shared
 	// rasterFromImage() path then converts and flips (it reads the Image
 	// bottom-up, which matches D3D's top-down storage).
@@ -607,24 +637,24 @@ readNativeTexture(Stream *stream)
 			img = pal;
 		}
 	}else{
-		int32 n = width*height;
+		uint32 n = (uint32)width * (uint32)height;	// 64-bit-safe pixel count
 		uint8 *s = data, *p = nil;
 		img = Image::create(width, height, 32);
 		if(img){
 			img->allocate();
 			p = img->pixels;
 			if(depth == 16){
-				for(int32 k = 0; k < n; k++){
+				for(uint32 k = 0; k < n; k++){
 					miniConvRGBA8888fromARGB1555(p, s);
 					s += 2; p += 4;
 				}
 			}else if(depth == 24){
-				for(int32 k = 0; k < n; k++){	// BGR -> RGBA
+				for(uint32 k = 0; k < n; k++){	// BGR -> RGBA
 					miniConvBGRA8888fromRGB888(p, s);
 					s += 3; p += 4;
 				}
 			}else{
-				for(int32 k = 0; k < n; k++){	// BGRA -> RGBA
+				for(uint32 k = 0; k < n; k++){	// BGRA -> RGBA
 					miniConvBGRA8888fromRGBA8888(p, s);
 					s += 4; p += 4;
 				}

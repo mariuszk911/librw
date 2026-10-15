@@ -25,13 +25,6 @@
 namespace rw {
 namespace mini {
 
-#if defined(RW_MINI_PISTORM3D)
-// Atlas feasibility probe: material ranges (the unit that becomes a draw) whose
-// texcoords stay inside [0,1] (an atlas can remap them) vs ranges with
-// tiled/repeating UVs (an atlas page cannot represent them).
-static unsigned long drawSortMeshTiled, drawSortMeshUntiled;
-#endif
-
 // ---------------------------------------------------------------------------
 // Per-frame distinct-texture probe (RwMiniOptions::texUniq, off by default).
 //
@@ -193,23 +186,6 @@ buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool resetAlpha)
 		                          &inst->minVert, &inst->numVertices);
 		assert(inst->minVert != 0xFFFFFFFF);
 		inst->material = mesh->material;
-#if defined(RW_MINI_PISTORM3D)
-		// Atlas feasibility: does this range tile (UV outside [0,1])? Sampled
-		// over the range's own indices, so a mixed geometry is split per mesh.
-		if(geo->numTexCoordSets > 0 && geo->texCoords[0]){
-			TexCoords *tc = geo->texCoords[0];
-			int tiled = 0;
-			for(int32 k = 0; k < mesh->numIndices; k++){
-				float u = tc[mesh->indices[k]].u;
-				float v = tc[mesh->indices[k]].v;
-				if(u < -0.001f || u > 1.001f || v < -0.001f || v > 1.001f){
-					tiled = 1;
-					break;
-				}
-			}
-			if(tiled) drawSortMeshTiled++; else drawSortMeshUntiled++;
-		}
-#endif
 		// On reinstance the vertex data is unchanged, so keep the previous
 		// per-mesh alpha flag: defaultInstanceCB only repopulates it when
 		// LOCKPRELIGHT is set, and clearing it would drop GL_BLEND for
@@ -662,10 +638,13 @@ drawSortAppendGroup(InstanceData *nin, uint32 *m, uint16 *nib, uint32 *outBytes,
 	nin[(*m)++] = e;
 }
 
-// Grow-only scratch reused for the merged output index buffer, so a geometry's
-// merge does not allocate+free a full second index buffer every load.
+// Grow-only scratch reused for the merged output index buffer and the merge's
+// per-call key/order/merged-inst arrays, so a geometry's merge (and every
+// reinstance re-merge) does not allocate+free its work buffers each time.
 static uint16 *drawSortScratch;
 static uint32 drawSortScratchCap;
+static uint8 *drawSortWork;
+static uint32 drawSortWorkCap;
 
 static void
 mergeRanges(Geometry *geo, InstanceDataHeader *header)
@@ -678,12 +657,18 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 	uint16 *ib = header->indexBuffer;
 	uint32 totalIndex = header->totalNumIndex ? header->totalNumIndex : 1;
 
-	// One combined allocation for the key/order/merged-inst arrays.
-	uint8 *work = (uint8*)rwMalloc(
-		n*(sizeof(DrawSortKey) + 2*sizeof(uint32) + sizeof(InstanceData)),
-		MEMDUR_EVENT | ID_GEOMETRY);
-	if(work == nil)
-		return;	// out of memory: keep the unsorted header
+	// One combined grow-only buffer for the key/order/merged-inst arrays.
+	uint32 workSize = n*(sizeof(DrawSortKey) + 2*sizeof(uint32) + sizeof(InstanceData));
+	if(drawSortWorkCap < workSize){
+		uint8 *p = (uint8*)rwMalloc(workSize, MEMDUR_GLOBAL);
+		if(p == nil)
+			return;	// out of memory: keep the unsorted header
+		if(drawSortWork)
+			rwFree(drawSortWork);
+		drawSortWork = p;
+		drawSortWorkCap = workSize;
+	}
+	uint8 *work = drawSortWork;
 	DrawSortKey *key = (DrawSortKey*)work;
 	uint32 *oop = (uint32*)(key + n);
 	uint32 *trn = oop + n;
@@ -691,10 +676,8 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 
 	if(drawSortScratchCap < totalIndex){
 		uint16 *p = (uint16*)rwMalloc(totalIndex*2, MEMDUR_GLOBAL);
-		if(p == nil){
-			rwFree(work);
-			return;
-		}
+		if(p == nil)
+			return;	// out of memory: keep the unsorted header
 		if(drawSortScratch)
 			rwFree(drawSortScratch);
 		drawSortScratch = p;
@@ -751,8 +734,6 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 	memcpy(inst, nin, m*sizeof(InstanceData));
 	header->numMeshes = m;
 
-	rwFree(work);
-
 	drawSortGeos++;
 	drawSortBefore += n;
 	drawSortAfter += m;
@@ -771,8 +752,6 @@ miniDrawSortDump(void)
 		return;
 	miniLog("mini: drawsort: geometries=%lu ranges %lu -> %lu",
 	        drawSortGeos, drawSortBefore, drawSortAfter);
-	miniLog("mini: uvspan: meshes untiled=%lu tiled=%lu (atlas-feasible vs not)",
-	        drawSortMeshUntiled, drawSortMeshTiled);
 #endif
 }
 
@@ -855,14 +834,12 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	if(isPrelit && (!reinstance || geo->lockedSinceInst & Geometry::LOCKPRELIGHT)){
 		for(a = attribs; a->index != ATTRIB_COLOR; a++)
 			;
-		instColor(VERT_RGBA, verts + a->offset,
-			geo->colors, header->totalNumVertex, a->stride);
-
-		// instColor returns whether any vertex alpha is != 0xFF. Stash it per
-		// mesh: defaultRenderCB/skinRenderCB use it to enable GL_BLEND (mirrors
+		// Convert colours per mesh and stash whether any vertex alpha is != 0xFF;
+		// defaultRenderCB/skinRenderCB use it to enable GL_BLEND (mirrors
 		// gl3pipe.cpp). Without it every prelit alpha-graded mesh (neon glows,
 		// light beams, fades) renders opaque - the whole quad is drawn because
-		// the alpha gradient is ignored.
+		// the alpha gradient is ignored. The per-mesh spans cover every
+		// referenced vertex, so no whole-buffer pass is needed.
 		InstanceData *inst = header->inst;
 		for(uint32 i = 0; i < header->numMeshes; i++){
 			inst->vertexAlpha = instColor(VERT_RGBA,
@@ -1235,8 +1212,9 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	// Classic MiniGL/Wazp3D nominally implements the client-array path, but its
 	// internal pipeline overflows on GTA's meshes, so keep it opt-in
 	// (RwMiniOptions::vertexArrays=1, debug/benchmarking only) and default to
-	// immediate.
-	if(rwminiGetOptions()->vertexArrays){
+	// immediate. arrayGeometryFits() bounds the absolute index like every other
+	// array path, so an oversized geometry still falls back to immediate.
+	if(rwminiGetOptions()->vertexArrays && arrayGeometryFits(header)){
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
 		if(needsColor && hasCol){

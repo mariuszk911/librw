@@ -470,14 +470,14 @@ Texture::streamReadNative(Stream *stream)
 		RWERROR((ERR_CHUNK, "STRUCT"));
 		return nil;
 	}
-	uint32 platform = stream->readU32();
-	stream->seek(-16);
 #ifdef RW_MINI
 	// MINI's reader validates the platform itself and handles both MINI-native
 	// TXDs and the GTA D3D8/D3D9 native blobs the original assets use; reVC then
 	// converts the resulting raster to the current platform.
 	return mini::readNativeTexture(stream);
 #else
+	uint32 platform = stream->readU32();
+	stream->seek(-16);
 	if(platform == FOURCC_PS2)
 		return ps2::readNativeTexture(stream);
 	if(platform == PLATFORM_D3D8)

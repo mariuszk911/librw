@@ -568,14 +568,17 @@ void
 Matrix::makeRotation(Matrix *dst, const V3d *axis, float32 angle)
 {
 	float32 len = dot(*axis, *axis);
+#ifdef RW_MINI
+	// Degenerate/near-zero axis: no meaningful rotation. Return identity rather
+	// than normalising a tiny axis (sqrtf of denormals is unreliable on the
+	// AmigaOS libm) or collapsing v=(0,0,0) to a scale-by-cos(theta). MINI-only:
+	// the other backends keep the original normalise-if-nonzero behaviour.
 	if(len < 1e-12f){
-		// Degenerate/near-zero axis: no meaningful rotation. Return identity
-		// rather than normalising a tiny axis (sqrtf of denormals is unreliable
-		// on this libm) or collapsing v=(0,0,0) to a scale-by-cos(theta).
 		*dst = identMat;
 		return;
 	}
-	len = 1.0f/sqrtf(len);
+#endif
+	if(len != 0.0f) len = 1.0f/sqrtf(len);
 	V3d v = rw::scale(*axis, len);
 	angle = angle*(float)M_PI/180.0f;
 	float32 s = sinf(angle);

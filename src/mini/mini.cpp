@@ -359,13 +359,6 @@ setTexture(int32 stage, Texture *tex)
 	filterMode = tex->getFilter();
 }
 
-uint32
-bindTexture(uint32 texid)
-{
-	glBindTexture(GL_TEXTURE_2D, texid);
-	return texid;
-}
-
 // ---------------------------------------------------------------------------
 // Render state
 // ---------------------------------------------------------------------------
@@ -1487,10 +1480,10 @@ registerPlatformPlugins(void)
 	                       driverOpen, driverClose);
 	miniLog("mini: registerNativeRaster");
 	registerNativeRaster();
-	miniLog("mini: initSkin");
-	initSkin();
-	miniLog("mini: initMatFX");
-	initMatFX();
+	// Skin and MatFX driver plugins are registered by the host's
+	// registerSkinPlugin()/registerMatFXPlugin() (which call mini::initSkin()/
+	// mini::initMatFX() under RW_MINI); registering them here as well would
+	// duplicate the driver entries (open twice, close twice).
 	miniLog("mini: registerPlatformPlugins done");
 }
 
