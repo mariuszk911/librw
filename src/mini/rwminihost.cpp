@@ -71,17 +71,11 @@ rwminiGetFrameStats(RwMiniStats *out)
 } /* extern "C" */
 
 /*
- * Defaults preserve the shipping behaviour. The client-array path depends on the
- * render platform: PiStorm3D's minigl.library implements the indexed array
- * pipeline, while classic MiniGL overflows on GTA's meshes and so stays on the
- * proven immediate path.
+ * Defaults preserve the shipping behaviour. minigl.library 29.x implements the
+ * indexed array pipeline, so the client-array path is on by default.
  */
 static const RwMiniOptions miniOptionDefaults = {
-#if defined(RW_MINI_PISTORM3D)
 	1,	/* vertexArrays */
-#else
-	0,	/* vertexArrays */
-#endif
 	1,	/* lockArrays */
 	1,	/* lockWin */
 	0,	/* motionBlur */

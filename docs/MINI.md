@@ -1,15 +1,13 @@
 # AmigaOS MiniGL backend (`RW_MINI`)
 
 `src/mini/` is a fixed-function backend that renders librw scenes through the
-Hyperion **MiniGL v1.2** API -- either the classic MiniGL/Warp3D library or
-PiStorm3D's ABI-compatible shared `minigl.library`. It has no shaders, no VBOs
-and no vertex-shader lighting: geometry is instanced into interleaved client
-arrays and drawn with `glVertexPointer`/`glDrawElements`, while Im2D/Im3D use
-immediate mode.
+PiStorm3D shared **minigl.library 29.x** (`proto/minigl.h` dispatch ABI). It has
+no shaders, no VBOs and no vertex-shader lighting: geometry is instanced into
+interleaved client arrays and drawn with `glVertexPointer`/`glDrawElements`,
+while Im2D/Im3D use immediate mode.
 
-Select the backend at build time with `-DRW_MINI` (and `-DRW_MINI_PISTORM3D`
-for the PiStorm3D dispatch ABI). `RW_MINI` also selects the `mini` RWDEVICE in
-`src/rwbase.h`.
+Select the backend at build time with `-DRW_MINI`. `RW_MINI` also selects the
+`mini` RWDEVICE in `src/rwbase.h`.
 
 ## The two seams
 
@@ -18,14 +16,13 @@ places, both small and single-purpose:
 
 | Concern | File |
 | --- | --- |
-| MiniGL ABI (classic `<mgl/gl.h>` vs PiStorm3D `<proto/minigl.h>`) | `src/mini/mglapi.h` |
+| MiniGL ABI (`<proto/minigl.h>` dispatch) | `src/mini/mglapi.h` |
 | Host services + feature options | `src/mini/rwminihost.h` |
 
 ### `mglapi.h`
 
-Chooses the MiniGL flavour and exposes one lowercase call surface for the rest
-of the backend. The classic path installs the created context as the global
-`mini_CurrentContext` (the static `gl*`/`mgl*` wrappers read it).
+Exposes one lowercase call surface for the rest of the backend on top of the
+minigl.library 29.x dispatch ABI.
 
 ### `rwminihost.h` / `rwminihost.cpp`
 
@@ -63,8 +60,8 @@ cmake -S . -B build-null -DLIBRW_PLATFORM=NULL -DLIBRW_TOOLS=OFF -DLIBRW_INSTALL
 cmake --build build-null -j
 ```
 
-The MINI backend itself needs the AmigaOS MiniGL/Warp3D headers (and, for
-PiStorm3D, `<proto/minigl.h>`), so it is cross-built, e.g. with the
+The MINI backend itself needs the AmigaOS minigl.library 29.x headers
+(`<proto/minigl.h>`), so it is cross-built, e.g. with the
 `amigadev/m68k-amigaos-gcc` toolchain:
 
 ```sh

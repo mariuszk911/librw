@@ -132,16 +132,11 @@ meshRangeIndexCount(Mesh *mesh, bool convert)
 // Index capacity the index buffer needs. Normally the mesh header's total
 // index count; when the draw-sort pass converts triangle strips to triangle
 // lists so ranges can be concatenated, each strip of L vertices becomes
-// 3*(L-2) list indices. Classic builds (and drawsort off) need no headroom.
+// 3*(L-2) list indices. With drawsort off, no headroom is needed.
 static bool
 meshRangesConvert(MeshHeader *meshh)
 {
-#if defined(RW_MINI_PISTORM3D)
 	return meshh->flags == MeshHeader::TRISTRIP && rwminiGetOptions()->drawSort;
-#else
-	(void)meshh;
-	return false;
-#endif
 }
 
 static uint32
@@ -575,7 +570,6 @@ storeLitColors(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *lit,
 	}
 }
 
-#if defined(RW_MINI_PISTORM3D)
 // ---------------------------------------------------------------------------
 // Draw-sort: coalesce a geometry's material ranges so one glDrawElements covers
 // all ranges that share the same render key (texture + material colour + blend).
@@ -739,20 +733,16 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 	drawSortAfter += m;
 }
 
-#endif // RW_MINI_PISTORM3D
-
 // Aggregate dump for the draw-sort pass, called from CStreaming::Shutdown.
-// Always defined (the caller is engine code shared by both renderers); a no-op
-// on the classic build and unless at least one geometry was merged.
+// Always defined (the caller is engine code); a no-op unless at least one
+// geometry was merged.
 extern "C" void
 miniDrawSortDump(void)
 {
-#if defined(RW_MINI_PISTORM3D)
 	if(drawSortGeos == 0)
 		return;
 	miniLog("mini: drawsort: geometries=%lu ranges %lu -> %lu",
 	        drawSortGeos, drawSortBefore, drawSortAfter);
-#endif
 }
 
 void
@@ -765,10 +755,8 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 
 	// The draw-sort merge collapses inst[] in place, so a reinstance pass must
 	// first restore the original per-mesh ranges from the mesh header.
-#if defined(RW_MINI_PISTORM3D)
 	if(reinstance)
 		buildMeshRanges(geo, header, false);
-#endif
 
 	if(!reinstance){
 		AttribDesc tmpAttribs[12];
@@ -878,11 +866,9 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		}
 	}
 
-#if defined(RW_MINI_PISTORM3D)
 	// Coalesce equal-key material ranges into one draw each (see mergeRanges).
 	if(rwminiGetOptions()->drawSort)
 		mergeRanges(geo, header);
-#endif
 }
 
 void
@@ -946,8 +932,7 @@ drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex)
 // index must stay below 16384. Chunking bounds the per-call index COUNT, not
 // the index MAGNITUDE, so geometries over the budget fall back to immediate
 // mode (logged once). maxIndexBound is computed once at instancing.
-// Defined outside the RW_MINI_PISTORM3D block: the MatFX ENVMAP pass
-// (matfxEnvPass, shared by both render platforms) also selects the array path.
+// The MatFX ENVMAP pass (matfxEnvPass) also selects the array path.
 static bool
 arrayGeometryFits(InstanceDataHeader *header)
 {
@@ -963,15 +948,12 @@ arrayGeometryFits(InstanceDataHeader *header)
 	return true;
 }
 
-#if defined(RW_MINI_PISTORM3D)
 // ---------------------------------------------------------------------------
-// PiStorm3D client-array path helpers
+// Client-array path helpers
 // ---------------------------------------------------------------------------
-// PiStorm3D's minigl.library implements the client-array/indexed path
+// minigl.library 29.x implements the client-array/indexed path
 // (glVertexPointer/glColorPointer/glTexCoordPointer + glDrawElements backed by
-// its vertexarray pipeline). These helpers are compiled only for the pistorm3d
-// render platform; the classic MiniGL/Wazp3D branch below stays byte-for-byte
-// as it was.
+// its vertexarray pipeline).
 
 // RwMiniOptions::lockWin: submit one GL_TRIANGLES index range as locked <=MGL_MAXVERTS
 // (1024)-vertex windows, so PiStorm3D's DrawLockedTriangles "gather each vertex
@@ -1080,7 +1062,6 @@ arraySkinPosEnsure(uint32 numVerts)
 	}
 	return arraySkinPos;
 }
-#endif
 
 void
 defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
@@ -1155,8 +1136,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		}
 	}
 
-#if defined(RW_MINI_PISTORM3D)
-	// PiStorm3D's minigl.library implements the client-array/indexed path
+	// minigl.library 29.x implements the client-array/indexed path
 	// (glVertexPointer/glColorPointer/glTexCoordPointer + glDrawElements), so
 	// submit each mesh with one (chunked) glDrawElements over the shared
 	// interleaved vertex buffer instead of per-vertex immediate mode. Pointers
@@ -1242,80 +1222,10 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		glPopMatrix();
 		return;
 	}
-#endif
 
-#if !defined(RW_MINI_PISTORM3D)
-	// Classic MiniGL/Wazp3D nominally implements the client-array path, but its
-	// internal pipeline overflows on GTA's meshes, so keep it opt-in
-	// (RwMiniOptions::vertexArrays=1, debug/benchmarking only) and default to
-	// immediate. arrayGeometryFits() bounds the absolute index like every other
-	// array path, so an oversized geometry still falls back to immediate.
-	if(rwminiGetOptions()->vertexArrays && arrayGeometryFits(header)){
-		glEnableClientState(GL_VERTEX_ARRAY);
-		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
-		if(needsColor && hasCol){
-			glEnableClientState(GL_COLOR_ARRAY);
-			glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
-		}else{
-			glDisableClientState(GL_COLOR_ARRAY);
-		}
-		if(hasTex){
-			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-			glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, vb + texOff);
-		}else{
-			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-		}
-
-		// Skip redundant texture/material/blend state. Scoped to this renderCB
-		// call (state may change between atomics).
-		InstanceData *ainst = header->inst;
-		int32 an = header->numMeshes;
-		Texture *lastTex = (Texture*)1;	// sentinel != any texture, incl. nil
-		uint32 lastMat = 0;
-		bool haveMat = false;
-		int32 lastBlend = -1;
-		while(an--){
-			Material *m = ainst->material;
-			uint32 mc = materialPackedRGBA(flags, m->color);
-			if(!haveMat || mc != lastMat){
-				setMaterial(flags, m->color, m->surfaceProps);
-				lastMat = mc;
-				haveMat = true;
-			}
-			if(m->texture != lastTex){
-				setTexture(0, m->texture);
-				lastTex = m->texture;
-				texUniqRecordTex(m->texture);
-			}
-			int32 blend = meshNeedsBlend(ainst, m) ? 1 : 0;
-			if(blend != lastBlend){
-				setBlendEnabled(blend);
-				lastBlend = blend;
-			}
-			const uint16 *idx = (uint16*)header->indexBuffer + ainst->offset/2;
-			if(isLit && storeColors)
-				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, idx, mc, isPrelit);
-			drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
-			if(prof)
-				miniRenderStats.cur.drawCalls++;
-			ainst++;
-		}
-
-		// Leave no client-array state set for the later 2D pass.
-		glDisableClientState(GL_VERTEX_ARRAY);
-		glDisableClientState(GL_COLOR_ARRAY);
-		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-
-		if(prof)
-			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
-		glPopMatrix();
-		return;
-	}
-#endif
-
-	// Immediate-mode fallback (classic default, PiStorm fallback). MiniGL's
-	// immediate vertex buffer is fixed at 256 entries, so chunk to 192 to stay
-	// clear of it and leave room for clipping.
+	// Immediate-mode fallback (RwMiniOptions::vertexArrays=0 or oversized
+	// geometry). MiniGL's immediate vertex buffer is fixed at 256 entries, so
+	// chunk to 192 to stay clear of it and leave room for clipping.
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){
@@ -1469,8 +1379,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	glPushMatrix();
 	setWorldMatrix(atomic->getFrame()->getLTM());
 
-#if defined(RW_MINI_PISTORM3D)
-	// PiStorm3D skinned path: when skin data is present the CPU 4-weight blend
+	// Skinned array path: when skin data is present the CPU 4-weight blend
 	// is unchanged, but the result goes into a scratch position array submitted
 	// once with glVertexPointer, and colours/texcoords stay as strided pointers
 	// over the original interleaved buffer (same vi numbering). Without skin
@@ -1572,10 +1481,9 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			return;
 		}
 	}
-#endif
 
-	// Immediate fallback (classic MiniGL, or PiStorm where the array path did not
-	// fit): the CPU 4-weight blend is interleaved with the immediate submission.
+	// Immediate fallback (where the array path did not fit): the CPU 4-weight
+	// blend is interleaved with the immediate submission.
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){

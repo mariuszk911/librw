@@ -4,15 +4,14 @@
 /*
  * AmigaOS fixed-function MiniGL backend (RW_MINI / PLATFORM_MINI).
  *
- * Targets the Hyperion MiniGL v1.2 API vendored at <root>/MiniGL (the same API
- * PiStorm3D's minigl.library is 100% compatible with). The backend is
- * fixed-function only: no shaders, no VBOs, no vertex shader lighting. Geometry
- * is instanced into interleaved client arrays and drawn with
- * glVertexPointer/glColorPointer/glTexCoordPointer + glDrawElements; Im2D/Im3D
- * use immediate mode.
+ * Targets the PiStorm3D shared minigl.library 29.x (`proto/minigl.h` dispatch
+ * ABI). The backend is fixed-function only: no shaders, no VBOs, no vertex
+ * shader lighting. Geometry is instanced into interleaved client arrays and
+ * drawn with glVertexPointer/glColorPointer/glTexCoordPointer + glDrawElements;
+ * Im2D/Im3D use immediate mode.
  *
  * The MiniGL headers are included by the implementation files (not here) so the
- * <mgl/gl.h> `gl*` macro layer does not leak into librw core.
+ * lowercase `gl*` wrapper layer does not leak into librw core.
  *
  * This header assumes the includer has already pulled in rwbase.h, rwplg.h,
  * rwpipeline.h, rwobjects.h and rwengine.h (the core headers have no include

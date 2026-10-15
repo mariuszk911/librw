@@ -340,7 +340,7 @@ rasterFromImage(Raster *raster, Image *image)
 		unlock = true;
 	}
 
-	// MiniGL/Warp3D use a top-left texture origin (unlike desktop OpenGL), so
+	// minigl.library uses a top-left texture origin (unlike desktop OpenGL), so
 	// the image is copied top-down with no flip.
 	uint8 *pixels = raster->pixels;
 	assert(pixels);
@@ -484,9 +484,9 @@ registerNativeRaster(void)
 // 16-bit ARGB1555 (little-endian), palettes RGBA8888.
 // ---------------------------------------------------------------------------
 
-// Halve an RGBA image (box filter) until it fits maxSize. Wazp3D reports
-// GL_MAX_TEXTURE_SIZE 256, so 512x512 TXD textures would otherwise fail to
-// upload and leave an undefined texture bound.
+// Halve an RGBA image (box filter) until it fits maxSize. A small reported
+// GL_MAX_TEXTURE_SIZE would otherwise fail the upload of 512x512 TXD textures
+// and leave an undefined texture bound.
 static void
 downscaleToFit(Image **pimg, int32 maxSize)
 {

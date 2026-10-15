@@ -97,9 +97,10 @@ add_library(librw
 )
 add_library(librw::librw ALIAS librw)
 
-# AmigaOS MiniGL backend. It needs the AmigaOS Warp3D/MiniGL headers, so a
-# host build (e.g. -DLIBRW_PLATFORM=NULL) would fail on the missing <mgl/gl.h>;
-# keep it opt-in and off by default. It is normally cross-built with the
+# AmigaOS MiniGL backend. It needs the AmigaOS minigl.library 29.x headers, so a
+# host build (e.g. -DLIBRW_PLATFORM=NULL) would fail on the missing
+# <proto/minigl.h>; keep it opt-in and off by default. It is normally
+# cross-built with the
 # amigadev/m68k-amigaos-gcc toolchain. rwminihost.cpp supplies the weak default
 # host services, so the backend links with no application.
 option(LIBRW_BUILD_MINI "Build the AmigaOS MiniGL backend" OFF)

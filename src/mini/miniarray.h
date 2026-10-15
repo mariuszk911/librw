@@ -116,7 +116,7 @@ miniStripChunkLen(int numIndex, int first)
 }
 
 // --- Depth-state mapping (mini.cpp setRenderState) -------------------------
-// OpenGL (and therefore MiniGL/Warp3D) only updates the depth buffer while the
+// OpenGL (and therefore minigl.library) only updates the depth buffer while the
 // depth test is enabled, so RW's "ZWRITE on, ZTEST off" state -- used by
 // CRadar::DrawRadarMask to stamp a depth mask for the round radar cut-out --
 // must keep GL_DEPTH_TEST enabled with an always-passing function, exactly as

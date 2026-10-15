@@ -13,10 +13,8 @@
 #include "../rwrender.h"
 #include "../rwengine.h"
 
-// MiniGL via the platform's MiniGL implementation (see mglapi.h):
-//  - PiStorm3D shared minigl.library (dispatch API), or
-//  - classic MiniGL v1.2 raw API.
-// GL types/enums always come from the in-tree Hyperion MiniGL v1.2 headers.
+// MiniGL via the PiStorm3D shared minigl.library 29.x (dispatch API); see
+// mglapi.h. GL types/enums come from the SDK's <proto/minigl.h>.
 #include "mglapi.h"
 
 #include "rwmini.h"
@@ -38,8 +36,8 @@ miniLog(const char *fmt, ...)
 	rwminiHostLog(buf);
 }
 
-// Lock the Warp3D hardware, retrying while the freshly opened fullscreen screen
-// settles (W3D_LockHardware can fail with W3D_NOTVISIBLE before it is front).
+// Lock the minigl.library display, retrying while the freshly opened fullscreen
+// screen settles (the lock can fail before the screen is front).
 static GLboolean
 miniLock(void)
 {
@@ -155,7 +153,7 @@ applyDepthMask(void)
 	}
 }
 
-// Apply the RW depth state pair to MiniGL. OpenGL (and thus MiniGL/Warp3D)
+// Apply the RW depth state pair to MiniGL. OpenGL (and thus minigl.library)
 // only updates the depth buffer while the depth test is enabled, so the RW
 // idiom "ZWRITE on, ZTEST off" (used by CRadar::DrawRadarMask to stamp a depth
 // mask for the circular radar cut-out) would otherwise write nothing. Keep the
@@ -585,7 +583,7 @@ setViewport(Raster *frameBuffer)
 void
 beginUpdate(Camera *cam)
 {
-	// Ensure the Warp3D hardware is locked for this frame's GL calls.
+	// Ensure the minigl.library display is locked for this frame's GL calls.
 	miniLock();
 
 	float32 view[16], proj[16];
@@ -696,12 +694,8 @@ showRaster(Raster *raster, uint32 flags)
 bool32
 rasterRenderFast(Raster *raster, int32 x, int32 y)
 {
-#ifdef RW_MINI_PISTORM3D
-	// PiStorm3D's shared minigl.library 29.x implements glCopyTexSubImage2D, so
-	// a CAMERA raster can be captured into a CAMERATEXTURE -- the CMBlur trails
-	// accumulation buffer. The classic MiniGL/WaZp3D build has no
-	// framebuffer-to-texture copy, so this remains a NOP there (and the symbol
-	// is not even referenced: the body is compiled out).
+	// minigl.library 29.x implements glCopyTexSubImage2D, so a CAMERA raster can
+	// be captured into a CAMERATEXTURE -- the CMBlur trails accumulation buffer.
 	//
 	// Offset math: anchor the copy to the BOTTOM of the POT texture, like librw's
 	// gl3 backend. MiniGL's readback is bottom-up while its texture upload is
@@ -743,7 +737,6 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 		}
 		break;
 	}
-#endif
 	return 0;
 }
 
@@ -1096,42 +1089,21 @@ static int winWidth, winHeight;
 static bool32 miniWindowed = 0;
 
 // ---------------------------------------------------------------------------
-// Video modes. MiniGL owns the RTG screen/window (MGLCreateContext opens it),
-// so the RW video-mode list is the Warp3D screen-mode list. We collect it once
-// after MGLInit and choose the context from it in DEVICESETVIDEOMODE.
+// Video modes. minigl.library owns the RTG screen/window (mglCreateContext
+// opens it); PiStorm3D creates its own display at an explicit size, so the RW
+// video-mode list is synthetic (the requested size + common modes) and chosen
+// in DEVICESETVIDEOMODE.
 // ---------------------------------------------------------------------------
 
 #define MINIMAXMODES 64
 
 static VideoMode miniModes[MINIMAXMODES];
-static int32 miniModeIDs[MINIMAXMODES];
 static int32 miniNumModes = 0;
 static int32 miniCurrentMode = -1;
-static int32 miniChosenID = 0;
-static bool32 miniHaveChosen = 0;
-// PiStorm3D: the enumerated screen modes above are the host's P96 modes, but
-// the driver creates its own display at an explicit size (mglCreateContext(w,h)),
-// so we present a synthetic list and never use mglCreateContextFromID. See
-// ensureMiniLib.
-static bool32 miniSynthetic = 0;
 
-static GLboolean
-collectScreenMode(MGLScreenMode *m)
-{
-	if(m->bit_depth < 15)
-		return GL_FALSE;
-	if(miniNumModes < MINIMAXMODES){
-		miniModeIDs[miniNumModes] = m->id;
-		miniModes[miniNumModes].width = m->width;
-		miniModes[miniNumModes].height = m->height;
-		miniModes[miniNumModes].depth = m->bit_depth;
-		miniModes[miniNumModes].flags = VIDEOMODEEXCLUSIVE;
-	}
-	miniNumModes++;
-	return GL_FALSE;	// collect all, do not stop at the first
-}
-
-#if defined(RW_MINI_PISTORM3D)
+// PiStorm3D's minigl.library renders through its own display at an explicit size
+// (mglCreateContext(w,h)); the host's P96/CGX screen-mode list is not the set of
+// context sizes it can open, so the mode list is synthetic (see ensureMiniLib).
 static void
 miniAddSyntheticMode(int w, int h)
 {
@@ -1141,20 +1113,18 @@ miniAddSyntheticMode(int w, int h)
 	for(i = 0; i < miniNumModes; i++)
 		if(miniModes[i].width == w && miniModes[i].height == h)
 			return;	// already present (incl. the requested size)
-	miniModeIDs[miniNumModes] = miniNumModes;
 	miniModes[miniNumModes].width = w;
 	miniModes[miniNumModes].height = h;
 	miniModes[miniNumModes].depth = 32;
 	miniModes[miniNumModes].flags = VIDEOMODEEXCLUSIVE;
 	miniNumModes++;
 }
-#endif
 
 static bool32 miniLibInited = 0;
 
-// MGLInit() only opens libraries, so it is safe at DEVICEOPEN. Doing it there
-// lets DEVICEGETNUMVIDEOMODES/DEVICESETVIDEOMODE (called by psSelectDevice
-// before DEVICEINIT) see the real Warp3D/CyberGraphX screen-mode list.
+// mglApiOpen() only opens libraries, so it is safe at DEVICEOPEN. Doing it
+// there lets DEVICEGETNUMVIDEOMODES/DEVICESETVIDEOMODE (called by psSelectDevice
+// before DEVICEINIT) see the real screen-mode list.
 static int
 ensureMiniLib(void)
 {
@@ -1165,15 +1135,11 @@ ensureMiniLib(void)
 			RWERROR((ERR_GENERAL, "mglApiOpen failed"));
 			return 0;
 		}
-		miniNumModes = 0;
-		mglGetSupportedScreenModes(collectScreenMode);
-#if defined(RW_MINI_PISTORM3D)
 		// PiStorm3D renders through its own display: the P96/CGX screen-mode
 		// list (frequently a single 640x480 entry) is not the set of context
 		// sizes mglCreateContext(w,h) can open. Present the requested size plus
 		// the common modes as synthetic fullscreen modes so the requested
-		// resolution is honoured. miniSynthetic routes DEVICESETVIDEOMODE and
-		// createMiniContext through the explicit-size path.
+		// resolution is honoured.
 		{
 			static const struct { int w, h; } common[] = {
 				{ 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 },
@@ -1186,12 +1152,9 @@ ensureMiniLib(void)
 			miniAddSyntheticMode(reqW, reqH);
 			for(i = 0; i < (int32)(sizeof(common)/sizeof(common[0])); i++)
 				miniAddSyntheticMode(common[i].w, common[i].h);
-			miniSynthetic = 1;
 		}
-#endif
 		miniLibInited = 1;
-		miniLog("mini: mglApiOpen ok, %d screen mode(s)%s", (int)miniNumModes,
-		        miniSynthetic ? " (synthetic)" : "");
+		miniLog("mini: mglApiOpen ok, %d screen mode(s)", (int)miniNumModes);
 	}
 	return 1;
 }
@@ -1199,30 +1162,19 @@ ensureMiniLib(void)
 static GLcontext
 createMiniContext(void)
 {
-	GLint w = winWidth, h = winHeight;
 	GLcontext ctx;
-#if defined(RW_MINI_PISTORM3D)
-	if(!miniWindowed){
-		// Fullscreen: clear any windowed request left by a previous context.
-		mglApiChooseWindowMode(GL_FALSE);
-	}
-#endif
 	if(miniWindowed){
 		// Windowed mode: ask MiniGL to open a window on the Workbench screen
-		// instead of a fullscreen RTG screen, then create the context with the
-		// requested window size.
+		// instead of a fullscreen RTG screen.
 		miniLog("mini: mglChooseWindowMode(GL_TRUE) + mglCreateContext(%dx%d)",
 		        (int)winWidth, (int)winHeight);
 		mglApiChooseWindowMode(GL_TRUE);
-		ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
-	}else if(miniHaveChosen){
-		miniLog("mini: mglCreateContextFromID(%d, %dx%d)", (int)miniChosenID,
-		        (int)w, (int)h);
-		ctx = mglApiCreateContextFromID(miniChosenID, &w, &h);
 	}else{
+		// Fullscreen: clear any windowed request left by a previous context.
 		miniLog("mini: mglCreateContext(%dx%d)", (int)winWidth, (int)winHeight);
-		ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
+		mglApiChooseWindowMode(GL_FALSE);
 	}
+	ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
 	miniLog("mini: context %s", ctx ? "created" : "FAILED");
 	return ctx;
 }
@@ -1235,9 +1187,8 @@ openMiniGL(EngineOpenParams *openparams)
 	miniWindowed = rwminiGetOptions()->windowed != 0;
 	miniLog("mini: DEVICEOPEN %dx%d %s", (int)winWidth, (int)winHeight,
 	        miniWindowed ? "(windowed)" : "(fullscreen)");
-	// The RTG screen/window is opened by MiniGL's MGLCreateContext (called
-	// from DEVICEINIT). On PiStorm3D the same MiniGL v1.2 API is exposed by
-	// minigl.library.
+	// The RTG screen/window is opened by minigl.library's mglCreateContext
+	// (called from DEVICEINIT).
 	return ensureMiniLib();
 }
 
@@ -1260,10 +1211,10 @@ initMiniGL(void)
 	// has no bounds check; a single batch larger than that (unindexed Im3D line
 	// strips / fans, for instance, which the librw Im2D/Im3D wrappers do not
 	// chunk) overruns the heap. Enlarge it before the context allocates its
-	// buffers. Must precede MGLCreateContext (which calls MGLInitContext).
+	// buffers. Must precede mglCreateContext.
 	//
-	// The client-array path (RwMiniOptions::vertexArrays, classic MiniGL and
-	// PiStorm3D) needs a lot more: the glDrawElements pipeline stores each
+	// The client-array path (RwMiniOptions::vertexArrays) needs a lot more:
+	// the glDrawElements pipeline stores each
 	// transformed vertex at VertexBuffer[absoluteIndex] and starts clipping at
 	// VertexBufferSize/2, so the buffer must be >= 2*maxVertexIndex. 32768
 	// supports meshes up to 16383 vertices (arrayGeometryFits() falls back to
@@ -1298,7 +1249,7 @@ initMiniGL(void)
 
 	miniLog("mini: GL_VERSION=%s", (const char*)glGetString(GL_VERSION));
 
-	// MiniGL defaults to MGL_LOCK_MANUAL: the Warp3D hardware must be locked
+	// minigl.library defaults to MGL_LOCK_MANUAL: the display must be locked
 	// before any hardware-touching GL call (texture upload, draw, clear).
 	// Lock here and keep it held; showRaster() unlocks for the flip and
 	// re-locks afterwards.
@@ -1404,10 +1355,8 @@ termMiniGL(void)
 	// mglApiClose() closed the MiniGL backend libraries; force a fresh
 	// mglApiOpen + mode enumeration on the next DEVICEOPEN (see _psSetVideoMode).
 	miniLibInited = 0;
-	miniHaveChosen = 0;
 	miniCurrentMode = -1;
 	miniNumModes = 0;
-	miniSynthetic = 0;
 	return 1;
 }
 
@@ -1458,20 +1407,13 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 			if(n < 0 || n >= miniNumModes)
 				return 0;
 			miniCurrentMode = n;
-			miniChosenID = miniModeIDs[n];
-			if(miniSynthetic){
-				// Explicit-size path: carry the chosen size into
-				// createMiniContext (and into a runtime mode change, whose
-				// DEVICEOPEN saw the previous size).
-				winWidth = miniModes[n].width;
-				winHeight = miniModes[n].height;
-				miniHaveChosen = 0;
-			}else{
-				miniHaveChosen = 1;
-			}
+			// Explicit-size path: carry the chosen size into createMiniContext
+			// (and into a runtime mode change, whose DEVICEOPEN saw the
+			// previous size).
+			winWidth = miniModes[n].width;
+			winHeight = miniModes[n].height;
 		}else{
 			miniCurrentMode = 0;
-			miniHaveChosen = 0;
 		}
 		return 1;
 	case DEVICEGETVIDEOMODEINFO:
@@ -1479,8 +1421,8 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 		if(miniNumModes > 0 && n >= 0 && n < miniNumModes){
 			*rwmode = miniModes[n];
 		}else{
-			// No Warp3D/CyberGraphX screen modes (e.g. PiStorm3D's
-			// minigl.library, which renders through its own display). Present
+			// No P96/CyberGraphX screen modes (PiStorm3D's minigl.library
+			// renders through its own display). Present
 			// the requested size as a single fullscreen mode; psSelectDevice()
 			// ignores any mode that is not flagged exclusive, so this must be
 			// set or RW init aborts with "no exclusive mode found".
