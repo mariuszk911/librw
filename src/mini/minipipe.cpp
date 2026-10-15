@@ -901,11 +901,16 @@ defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header)
 void
 drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex)
 {
+	int prof = miniStatsActive();
 	if(primType == GL_TRIANGLE_STRIP){
 		int32 start = 0;
 		while(start < numIndex){
 			int32 cnt = miniStripChunkLen(numIndex, start);
 			glDrawElements(primType, (GLsizei)cnt, GL_UNSIGNED_SHORT, idx + start);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
 			if(start + cnt >= numIndex) break;
 			start += cnt - 2;
 		}
@@ -915,13 +920,22 @@ drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex)
 		// chunk boundary, re-centre on the wrong vertex). Engine fans are
 		// small wedges (radar, <= 8 vertices); submit in one call. Callers
 		// keep oversize fans off the array path (see im2DSubmit/im3DSubmit).
-		if(numIndex >= 3)
+		if(numIndex >= 3){
 			glDrawElements(primType, (GLsizei)numIndex, GL_UNSIGNED_SHORT, idx);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)numIndex;
+			}
+		}
 	}else{
 		for(int32 first = 0; first < numIndex; ){
 			int32 cnt = miniTriChunkLen(numIndex, first);
 			if(cnt < 3) break;
 			glDrawElements(primType, (GLsizei)cnt, GL_UNSIGNED_SHORT, idx + first);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
 			first += cnt;
 		}
 	}
@@ -1062,6 +1076,10 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	bool isPrelit = !!(flags & Geometry::PRELIT);
 	uint32 stride = header->numAttribs ? header->attribDesc[0].stride : 0;
 	uint8 *vb = header->vertexBuffer;
+	int prof = miniStatsActive();
+	unsigned int t0 = prof ? rwminiHostMicros() : 0;
+	if(prof)
+		miniRenderStats.cur.meshes++;
 
 	// The 2D sky/horizon pass clobbers the global MiniGL matrices; restore the
 	// camera projection/view before composing this mesh's world transform.
@@ -1192,6 +1210,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				drawLockedWindows(idx, (int32)ainst->numIndex);
 			else
 				drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
+			if(prof)
+				miniRenderStats.cur.drawCalls++;
 			ainst++;
 		}
 
@@ -1203,6 +1223,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		glDisableClientState(GL_COLOR_ARRAY);
 		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
+		if(prof)
+			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
 		glPopMatrix();
 		return;
 	}
@@ -1260,6 +1282,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			if(isLit && storeColors)
 				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, idx, mc, isPrelit);
 			drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
+			if(prof)
+				miniRenderStats.cur.drawCalls++;
 			ainst++;
 		}
 
@@ -1268,6 +1292,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		glDisableClientState(GL_COLOR_ARRAY);
 		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
+		if(prof)
+			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
 		glPopMatrix();
 		return;
 	}
@@ -1307,9 +1333,13 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			}
 			glEnd();
 		}
+		if(prof)
+			miniRenderStats.cur.drawCalls++;
 		inst++;
 	}
 
+	if(prof)
+		miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
 	glPopMatrix();
 }
 
@@ -1366,6 +1396,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	uint8 *vb = header->vertexBuffer;
 	Skin *skin = Skin::get(geo);
 	HAnimHierarchy *hier = skin ? Skin::getHierarchy(atomic) : nil;
+	int prof = miniStatsActive();
+	unsigned int t0 = prof ? rwminiHostMicros() : 0;
 
 	uint32 posOff = 0, colOff = 0, texOff = 0;
 	bool hasCol = false, hasTex = false;
@@ -1501,6 +1533,10 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 					drawLockedWindows(idx, (int32)ainst->numIndex);
 				else
 					drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
+				if(prof){
+					miniRenderStats.cur.skinMeshes++;
+					miniRenderStats.cur.drawCalls++;
+				}
 				ainst++;
 			}
 
@@ -1512,6 +1548,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			glDisableClientState(GL_COLOR_ARRAY);
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 
+			if(prof)
+				miniRenderStats.cur.skinUs += rwminiHostMicros() - t0;
 			glPopMatrix();
 			return;
 		}
@@ -1556,10 +1594,20 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				glVertex3f(px, py, pz);
 			}
 			glEnd();
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
+		}
+		if(prof){
+			miniRenderStats.cur.drawCalls++;
+			miniRenderStats.cur.skinMeshes++;
 		}
 		inst++;
 	}
 
+	if(prof)
+		miniRenderStats.cur.skinUs += rwminiHostMicros() - t0;
 	glPopMatrix();
 }
 
@@ -1681,6 +1729,7 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	}
 	V3d *normals = geo->morphTargets[0].normals;
 	bool flipU = MatFX::envMapFlipU;
+	int prof = miniStatsActive();
 
 	// Early-out: the MatFX pipeline is also selected for non-ENVMAP effects
 	// (DUAL/UVTRANSFORM), which have nothing for this pass to draw.
@@ -1813,8 +1862,14 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 					glVertex3f(p[0], p[1], p[2]);
 				}
 				glEnd();
+				if(prof){
+					miniRenderStats.cur.chunks++;
+					miniRenderStats.cur.verts += (unsigned int)cnt;
+				}
 			}
 		}
+		if(prof)
+			miniRenderStats.cur.drawCalls++;
 	}
 
 	if(useArrays){

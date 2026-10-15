@@ -9,6 +9,8 @@
 
 #include "rwminihost.h"
 
+#include <string.h>	/* memset for the zeroed stats default */
+
 #if defined(__GNUC__)
 #define RWMINI_WEAK __attribute__((weak))
 #else
@@ -42,6 +44,28 @@ RWMINI_WEAK FILE *
 rwminiHostFopen(const char *name, const char *mode)
 {
 	return fopen(name, mode);
+}
+
+/* No host clock: harmless because it is only read while stats collection is
+ * enabled, and a zero delta merely reports no measured time. */
+RWMINI_WEAK unsigned int
+rwminiHostMicros(void)
+{
+	return 0u;
+}
+
+/* Without the MINI backend (or before rwminiStatsEnable) the stats query
+ * returns a zeroed snapshot with zero caps. */
+RWMINI_WEAK void
+rwminiStatsEnable(int on)
+{
+	(void)on;
+}
+
+RWMINI_WEAK void
+rwminiGetFrameStats(RwMiniStats *out)
+{
+	memset(out, 0, sizeof(*out));
 }
 
 } /* extern "C" */

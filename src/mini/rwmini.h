@@ -20,6 +20,7 @@
  */
 
 #include "rwminihost.h"		// host services + feature options (the only seam)
+#include "rwministats.h"	// per-frame render-stats aggregation
 
 namespace rw {
 
@@ -40,6 +41,12 @@ void miniLog(const char *fmt, ...);
 void registerPlatformPlugins(void);
 
 extern Device renderdevice;
+
+// Per-frame render-stats aggregation (rwministats.h), defined in mini.cpp. The
+// render passes add to miniRenderStats.cur while miniStatsActive() (collection
+// enabled); showRaster publishes it into .last and clears the per-frame fields.
+extern MiniStatsAccum miniRenderStats;
+int miniStatsActive(void);
 
 // Vertex formats. Mirrors the RWDEVICE layout gl3/d3d expose; the memory layout
 // is identical to rw::gl3's Im3DVertex/Im2DVertex so fakerw's wrappers can

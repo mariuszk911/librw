@@ -40,6 +40,11 @@ void rwminiHostFrontScreen(void);
  * host whose volume needs case-correction/normalisation supplies its own. */
 FILE *rwminiHostFopen(const char *name, const char *mode);
 
+/* Monotonic microseconds for the per-pass render-stats timers. The default
+ * returns 0 (no clock); it is read only while stats collection is enabled, so
+ * the disabled path pays nothing. */
+unsigned int rwminiHostMicros(void);
+
 /* ---------------------------------------------------------------------------
  * Feature options
  *
@@ -67,6 +72,38 @@ void rwminiSetOptions(const RwMiniOptions *o);
 
 /* The options in effect (never nil). */
 const RwMiniOptions *rwminiGetOptions(void);
+
+/* ---------------------------------------------------------------------------
+ * Render statistics
+ *
+ * The backend collects per-frame render numbers plus the static device caps;
+ * the application pulls a snapshot with rwminiGetFrameStats() -- librw never
+ * pushes to the application. Collection is off by default: enabling it makes
+ * each timed pass read rwminiHostMicros(), so the application turns it on only
+ * while profiling. Everything is a plain unsigned int (no bitfields) so the
+ * layout is identical on the 68k target and the host.
+ * ------------------------------------------------------------------------- */
+
+typedef struct RwMiniStats {
+	/* per-pass timing, microseconds, last published frame */
+	unsigned int drawUs, skinUs, im2dUs, im3dUs;
+	/* submission counts, items, last published frame */
+	unsigned int meshes, skinMeshes, drawCalls, texBinds, stateChanges, chunks, verts;
+	/* static capabilities (not per-frame) */
+	unsigned int maxTextureSize;	/* texels */
+	unsigned int vertexBufferSize;	/* vertices */
+	unsigned int textureBufferSize;	/* texture-object slots */
+	unsigned int vertexArrays;	/* 1 = client-array path, 0 = immediate */
+} RwMiniStats;
+
+/* Enable/disable collection (off by default). Enabling adds a clock read to
+ * each timed pass, so call it only while profiling. Call before the device is
+ * opened; the caps are filled at device init regardless. */
+void rwminiStatsEnable(int on);
+
+/* Copy the last published frame plus the static caps. The per-frame fields are
+ * zero while collection is off and before the first frame is published. */
+void rwminiGetFrameStats(RwMiniStats *out);
 
 #ifdef __cplusplus
 }

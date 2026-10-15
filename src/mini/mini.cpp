@@ -56,6 +56,43 @@ miniLock(void)
 
 MiniCaps miniCaps;
 
+// Per-frame render stats (rwministats.h). Collection is off by default: the
+// render passes gate their counters and clock reads on statsEnabled, so the
+// shipping path never touches rwminiHostMicros(). showRaster publishes cur into
+// last at the frame boundary.
+MiniStatsAccum miniRenderStats;
+static int statsEnabled;
+
+// Static caps, resolved at DEVICEINIT from miniCaps and the chosen buffer sizes.
+static unsigned int statsVertexBuf, statsTextureBuf;
+
+// Layout pinned against the flat all-unsigned-int contract (68k ABI: no
+// -malign-int, so 15 * 4 bytes and no padding).
+static_assert(sizeof(RwMiniStats) == 60, "RwMiniStats layout changed");
+
+int
+miniStatsActive(void)
+{
+	return statsEnabled;
+}
+
+void
+miniStatsEnable(int on)
+{
+	statsEnabled = on ? 1 : 0;
+	miniStatsClearAll(&miniRenderStats);
+}
+
+void
+miniStatsSnapshot(RwMiniStats *out)
+{
+	*out = miniRenderStats.last;
+	out->maxTextureSize = (unsigned int)miniCaps.maxTextureSize;
+	out->vertexBufferSize = statsVertexBuf;
+	out->textureBufferSize = statsTextureBuf;
+	out->vertexArrays = rwminiGetOptions()->vertexArrays ? 1u : 0u;
+}
+
 // ---------------------------------------------------------------------------
 // Render state (RW -> fixed-function MiniGL). We keep the RW values so
 // getRenderState can report them back; MiniGL is called immediately.
@@ -333,6 +370,8 @@ setTexture(int32 stage, Texture *tex)
 	currentTextureRaster = raster;
 	applyTextureEnable();
 	glBindTexture(GL_TEXTURE_2D, ras->texid);
+	if(statsEnabled)
+		miniRenderStats.cur.texBinds++;
 
 	uint32 filter = tex->getFilter();
 	if(filter != ras->filterMode){
@@ -367,6 +406,8 @@ void
 setRenderState(int32 state, void *pvalue)
 {
 	uint32 value = (uint32)(uintptr)pvalue;
+	if(statsEnabled)
+		miniRenderStats.cur.stateChanges++;
 	switch(state){
 	case TEXTURERASTER:
 		currentTextureRaster = (Raster*)pvalue;
@@ -647,6 +688,11 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 void
 showRaster(Raster *raster, uint32 flags)
 {
+	// Frame boundary: publish the frame just drawn, then clear the per-frame
+	// fields so the next frame accumulates from zero. Single-threaded (the
+	// render thread writes, the game thread reads at frame end), so no locking.
+	if(statsEnabled)
+		miniStatsPublish(&miniRenderStats);
 	// mglSwitchDisplay() unlocks the hardware and flips; re-lock afterwards so
 	// the next frame / any texture upload stays locked.
 	mglSwitchDisplay();
@@ -912,8 +958,11 @@ im2DRenderTriangle(void *vertices, int32 numVertices, int32 vert1, int32 vert2, 
 void
 im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
 {
+	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
 	im2DSetXform();
 	im2DSubmit(primType, (Im2DVertex*)vertices, numVertices, nil, 0);
+	if(statsEnabled)
+		miniRenderStats.cur.im2dUs += rwminiHostMicros() - t0;
 }
 
 void
@@ -921,9 +970,12 @@ im2DRenderIndexedPrimitive(PrimitiveType primType,
 	void *vertices, int32 numVertices,
 	void *indices, int32 numIndices)
 {
+	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
 	im2DSetXform();
 	im2DSubmit(primType, (Im2DVertex*)vertices, numVertices,
 	           (const uint16*)indices, numIndices);
+	if(statsEnabled)
+		miniRenderStats.cur.im2dUs += rwminiHostMicros() - t0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,13 +1069,19 @@ im3DRenderPrimitive(PrimitiveType primType)
 {
 	// Never called by the engine (only the indexed variant is); converted for
 	// completeness alongside it.
+	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
 	im3DSubmit(primType, nil, 0);
+	if(statsEnabled)
+		miniRenderStats.cur.im3dUs += rwminiHostMicros() - t0;
 }
 
 void
 im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
 {
+	unsigned int t0 = statsEnabled ? rwminiHostMicros() : 0;
 	im3DSubmit(primType, (const uint16*)indices, numIndices);
+	if(statsEnabled)
+		miniRenderStats.cur.im3dUs += rwminiHostMicros() - t0;
 }
 
 void
@@ -1217,6 +1275,7 @@ initMiniGL(void)
 	// supports meshes up to 16383 vertices (arrayGeometryFits() falls back to
 	// immediate above that). The immediate path only needs the 4096 used before.
 	mglChooseVertexBufferSize(rwminiGetOptions()->vertexArrays ? 32768 : 4096);
+	statsVertexBuf = rwminiGetOptions()->vertexArrays ? 32768u : 4096u;
 	miniLog("mini: vertex array path %s (buffer %d)",
 	        rwminiGetOptions()->vertexArrays ? "ON - client arrays + glDrawElements" : "OFF - immediate mode",
 	        rwminiGetOptions()->vertexArrays ? 32768 : 4096);
@@ -1229,6 +1288,7 @@ initMiniGL(void)
 	// raise it well clear of the default. Harmless where the backend already
 	// allocates texture names dynamically (PiStorm3D).
 	mglChooseTextureBufferSize(8192);
+	statsTextureBuf = 8192u;
 	miniLog("mini: texture buffer size 8192");
 
 	// mglCreateContext() installs the new context as MiniGLDispatch's current
@@ -1508,6 +1568,24 @@ Device renderdevice = {
 };
 
 }
+}
+
+// ---------------------------------------------------------------------------
+// Render-stats pull API (strong definitions): override rwminihost.cpp's weak
+// zero/no-op defaults when the MINI backend is linked. reVC's facade pulls a
+// snapshot through rwminiGetFrameStats().
+// ---------------------------------------------------------------------------
+
+extern "C" void
+rwminiStatsEnable(int on)
+{
+	rw::mini::miniStatsEnable(on);
+}
+
+extern "C" void
+rwminiGetFrameStats(RwMiniStats *out)
+{
+	rw::mini::miniStatsSnapshot(out);
 }
 
 // ---------------------------------------------------------------------------
