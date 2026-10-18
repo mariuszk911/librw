@@ -54,6 +54,15 @@ rwminiHostMicros(void)
 	return 0u;
 }
 
+RWMINI_WEAK int
+rwminiHostGetModes(int *widths, int *heights, int maxModes)
+{
+	(void)widths;
+	(void)heights;
+	(void)maxModes;
+	return 0;
+}
+
 /* Without the MINI backend (or before rwminiStatsEnable) the stats query
  * returns a zeroed snapshot with zero caps. */
 RWMINI_WEAK void

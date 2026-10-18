@@ -555,6 +555,11 @@ applyCameraMatrices(void)
 
 static int32 presentWidth, presentHeight;
 
+// Windowed mode requested by the host. When it supplies a window, MiniGL
+// adopts it with mglCreateContextFromWindow; otherwise it opens its own.
+static bool32 miniWindowed = 0;
+static void *miniAppWindow = 0;
+
 static void
 setViewport(Raster *frameBuffer)
 {
@@ -1083,11 +1088,6 @@ im3DEnd(void)
 
 static int winWidth, winHeight;
 
-// Windowed mode (opened on the Workbench screen instead of a fullscreen RTG
-// screen). Requested by the host through RwMiniOptions::windowed; honoured by
-// createMiniContext via mglChooseWindowMode.
-static bool32 miniWindowed = 0;
-
 // ---------------------------------------------------------------------------
 // Video modes. minigl.library owns the RTG screen/window (mglCreateContext
 // opens it); PiStorm3D creates its own display at an explicit size, so the RW
@@ -1148,10 +1148,23 @@ ensureMiniLib(void)
 			int32 i;
 			int reqW = winWidth > 0 ? winWidth : 640;
 			int reqH = winHeight > 0 ? winHeight : 480;
+			int hostW[MINIMAXMODES], hostH[MINIMAXMODES];
+			int hostModes;
 			miniNumModes = 0;
 			miniAddSyntheticMode(reqW, reqH);
-			for(i = 0; i < (int32)(sizeof(common)/sizeof(common[0])); i++)
-				miniAddSyntheticMode(common[i].w, common[i].h);
+			hostModes = rwminiHostGetModes(hostW, hostH, MINIMAXMODES);
+			if(hostModes < 0)
+				hostModes = 0;
+			else if(hostModes > MINIMAXMODES)
+				hostModes = MINIMAXMODES;
+			for(i = 0; i < hostModes; i++)
+				miniAddSyntheticMode(hostW[i], hostH[i]);
+			// The hardcoded list is only a last resort when the system has no
+			// usable display-database modes.
+			if(hostModes == 0){
+				for(i = 0; i < (int32)(sizeof(common)/sizeof(common[0])); i++)
+					miniAddSyntheticMode(common[i].w, common[i].h);
+			}
 		}
 		miniLibInited = 1;
 		miniLog("mini: mglApiOpen ok, %d screen mode(s)", (int)miniNumModes);
@@ -1163,18 +1176,25 @@ static GLcontext
 createMiniContext(void)
 {
 	GLcontext ctx;
-	if(miniWindowed){
-		// Windowed mode: ask MiniGL to open a window on the Workbench screen
-		// instead of a fullscreen RTG screen.
+
+	if(miniWindowed && miniAppWindow){
+		// The host owns the fixed-size window; MiniGL allocates its offscreen
+		// render target from the window's inner size and presents with ClipBlit.
+		miniLog("mini: mglCreateContextFromWindow(app window)");
+		ctx = mglApiCreateContextFromWindow(miniAppWindow);
+	}else if(miniWindowed){
+		// Windowed mode without a host window: ask MiniGL to open a window on
+		// the Workbench screen instead of a fullscreen RTG screen.
 		miniLog("mini: mglChooseWindowMode(GL_TRUE) + mglCreateContext(%dx%d)",
 		        (int)winWidth, (int)winHeight);
 		mglApiChooseWindowMode(GL_TRUE);
+		ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
 	}else{
 		// Fullscreen: clear any windowed request left by a previous context.
 		miniLog("mini: mglCreateContext(%dx%d)", (int)winWidth, (int)winHeight);
 		mglApiChooseWindowMode(GL_FALSE);
+		ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
 	}
-	ctx = mglApiCreateContext(0, 0, winWidth, winHeight);
 	miniLog("mini: context %s", ctx ? "created" : "FAILED");
 	return ctx;
 }
@@ -1185,10 +1205,12 @@ openMiniGL(EngineOpenParams *openparams)
 	winWidth = openparams->width;
 	winHeight = openparams->height;
 	miniWindowed = rwminiGetOptions()->windowed != 0;
-	miniLog("mini: DEVICEOPEN %dx%d %s", (int)winWidth, (int)winHeight,
-	        miniWindowed ? "(windowed)" : "(fullscreen)");
+	miniAppWindow = openparams->window;
+	miniLog("mini: DEVICEOPEN %dx%d %s%s", (int)winWidth, (int)winHeight,
+	        miniWindowed ? "(windowed)" : "(fullscreen)",
+	        miniAppWindow ? " app-window" : "");
 	// The RTG screen/window is opened by minigl.library's mglCreateContext
-	// (called from DEVICEINIT).
+	// (called from DEVICEINIT), or supplied by the host above.
 	return ensureMiniLib();
 }
 
@@ -1238,7 +1260,7 @@ initMiniGL(void)
 	statsTextureBuf = (unsigned int)texbufSize;
 	miniLog("mini: texture buffer size %d", texbufSize);
 
-	// mglCreateContext() installs the new context as MiniGLDispatch's current
+	// createMiniContext() installs the new context as MiniGLDispatch's current
 	// context (the lowercase gl* wrappers use it implicitly).
 	GLcontext ctx = createMiniContext();
 	if(ctx == nil){
@@ -1357,6 +1379,8 @@ termMiniGL(void)
 	miniLibInited = 0;
 	miniCurrentMode = -1;
 	miniNumModes = 0;
+	// The host owns the window and closes it after RW teardown.
+	miniAppWindow = 0;
 	return 1;
 }
 

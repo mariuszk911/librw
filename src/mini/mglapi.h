@@ -18,6 +18,8 @@
 #define mglApiClose()  MiniGLClose()
 #define mglApiCreateContext(offx, offy, w, h) \
 	((GLcontext)mglCreateContext((offx), (offy), (w), (h)))
+#define mglApiCreateContextFromWindow(win) \
+	((GLcontext)mglCreateContextFromWindow((struct Window *)(win)))
 #define mglApiChooseWindowMode(flag) mglChooseWindowMode((flag))
 
 #endif /* RW_MINI_MGLAPI_H */

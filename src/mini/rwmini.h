@@ -27,7 +27,7 @@ namespace rw {
 
 struct EngineOpenParams
 {
-	void *window;		// RTG window/bitmap handle owned by src/skel/amigaos
+	void *window;		// application-owned Intuition window (IDCMP)
 	int width, height;
 	const char *windowtitle;
 };

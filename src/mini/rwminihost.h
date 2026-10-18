@@ -45,6 +45,11 @@ FILE *rwminiHostFopen(const char *name, const char *mode);
  * the disabled path pays nothing. */
 unsigned int rwminiHostMicros(void);
 
+/* Fill widths/heights with system display modes (up to maxModes) and return
+ * the count. The default reports none; the AmigaOS host queries the graphics
+ * display database so the synthetic mode list reflects real screen modes. */
+int rwminiHostGetModes(int *widths, int *heights, int maxModes);
+
 /* ---------------------------------------------------------------------------
  * Feature options
  *
