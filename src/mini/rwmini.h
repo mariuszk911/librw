@@ -122,7 +122,7 @@ extern MiniCaps miniCaps;
 // Instance data: interleaved client vertex arrays, no GL buffer objects.
 struct AttribDesc
 {
-	uint32 index;	// 0=pos 1=color 2=tex0 ... (see AttribIndices)
+	uint32 index;	// 0=pos 1=color 2=tex0 3=normal (see AttribIndices)
 	int32  type;	// 0 float, 2 ubyte
 	bool32 normalized;
 	int32  size;
@@ -135,6 +135,11 @@ enum AttribIndices
 	ATTRIB_POS = 0,
 	ATTRIB_COLOR,
 	ATTRIB_TEXCOORDS0,
+	// Appended: per-vertex object-space normals for the QPU lighting path. The
+	// CPU path reads geo->morphTargets[0].normals directly, so this attribute
+	// exists only while RwMiniOptions::miniLightQpu / _PRELIT is set; with QPU
+	// off the interleaved layout is unchanged.
+	ATTRIB_NORMAL,
 };
 
 struct InstanceData
@@ -176,6 +181,12 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 	// changes. 0/ nil = none yet (lightStateHash() never returns 0).
 	uint32      litStamp;
 	void       *litAtomic;
+	// Per-geometry lighting-input serial, bumped when normals or prelit colours
+	// are re-uploaded. It is mixed into the per-atomic lit-colour key so every
+	// atomic sharing this geometry recomputes, without invalidating unrelated
+	// geometries (a global epoch made per-frame water normal edits thrash the
+	// whole scene's CPU lighting).
+	uint32      litSerial;
 
 	InstanceData *inst;
 };
@@ -205,6 +216,24 @@ void setWorldMatrix(Matrix *mat);
 // Re-applies the camera projection/view captured in beginUpdate() if a 2D draw
 // has since overwritten the (global) MiniGL matrix stacks. No-op otherwise.
 void applyCameraMatrices(void);
+// Bumped whenever the view matrix is (re)loaded (beginUpdate and the 2D-restore
+// path). The QPU light-state cache is keyed on it because glLightfv(GL_POSITION)
+// stores the direction in eye space at call time, so a view change invalidates
+// every cached light even when the object-space light state is unchanged.
+extern uint32 miniViewSerial;
+// Copy the column-major camera view captured in beginUpdate(). The QPU light
+// path computes eye-space directions and uploads them under an identity
+// modelview, so it needs the same view the normal transform will use.
+void getViewMatrix(float32 *out);
+
+// Diagnostic coverage counters for the QPU A/B (not part of the ABI-pinned
+// RwMiniStats). Counted once per world atomic while miniStatsEnabled.
+extern uint32 miniQpuAtomics;
+extern uint32 miniCpuLitAtomics;
+extern uint32 miniCpuPrelitAtomics;	// CPU-lit, PRELIT, !MODULATE
+extern uint32 miniCpuPrelitModAtomics;	// CPU-lit, PRELIT, MODULATE
+extern uint32 miniCpuNonPrelitModAtomics;	// CPU-lit, !PRELIT, MODULATE
+extern uint32 miniCpuScaledAtomics;	// CPU-lit, non-rigid LTM (overlaps)
 // Submit one mesh's index range with chunked glDrawElements, bounded to the
 // library's fixed scratch (see minipipe.cpp). Shared by the world-array
 // renderCBs and the Im2D/Im3D array path so the bounds cannot drift.

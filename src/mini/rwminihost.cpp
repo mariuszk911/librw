@@ -93,6 +93,9 @@ static const RwMiniOptions miniOptionDefaults = {
 	1,	/* miniLight */
 	1,	/* matfx */
 	0,	/* windowed */
+	0,	/* miniLightQpu */
+	0,	/* miniLightQpuPrelit */
+	0,	/* miniLightQpuPrelitModulate */
 };
 
 static RwMiniOptions miniOptions = miniOptionDefaults;

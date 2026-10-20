@@ -135,6 +135,12 @@ static float32 mini3DView[16];
 static float32 mini3DProj[16];
 static bool32 mini3DValid = 0;
 static bool32 mini2DDirty = 0;
+// Eye-space light positions are captured by glLightfv(GL_POSITION), so every
+// QPU light upload is only valid for the view it was made under. minipipe.cpp
+// keys its light-state cache on this counter and bumps it when the view is
+// reloaded (setViewMatrix is the single path: beginUpdate and the 2D restore
+// both go through it).
+uint32 miniViewSerial = 1;
 // T4: true while the 2D ortho/identity pair is the current MiniGL transform.
 // Set by im2DSetXform(); cleared by every 3D matrix load (setWorldMatrix /
 // setViewMatrix / setProjectionMatrix) and on viewport changes, so the cached
@@ -525,6 +531,10 @@ static void
 setViewMatrix(float32 *view)
 {
 	mini2DXformActive = 0;
+	// GL_POSITION is stored in eye space when glLightfv is called, so a new view
+	// invalidates the QPU light-state cache even for identical object-space
+	// directions (the cache lives in minipipe.cpp).
+	miniViewSerial++;
 	glMatrixMode(GL_MODELVIEW);
 	glLoadMatrixf(view);
 }
@@ -547,6 +557,20 @@ applyCameraMatrices(void)
 	mini2DDirty = 0;
 	setProjectionMatrix(mini3DProj);
 	setViewMatrix(mini3DView);
+}
+
+// Column-major camera view captured in beginUpdate(). The QPU light path
+// uploads eye-space directions under an identity modelview so the cached light
+// state is independent of each atomic's world transform (see minipipe.cpp).
+void
+getViewMatrix(float32 *out)
+{
+	if(!mini3DValid){
+		memset(out, 0, 16*sizeof(float32));
+		out[0] = out[5] = out[10] = out[15] = 1.0f;
+		return;
+	}
+	memcpy(out, mini3DView, sizeof(mini3DView));
 }
 
 // ---------------------------------------------------------------------------
@@ -682,14 +706,56 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	applyDepthMask();
 }
 
+// Periodic A/B summary: average the per-frame MINI counters over 300 frames and
+// report how many world atomics took the QPU vs the CPU-lit path. Only called
+// while REVC_PROFILE=1; the line itself needs REVC_MINILOG=1 to reach the log.
+static void
+logMiniStatsWindow(void)
+{
+	static uint32 frames, sumDrawUs, sumCalls, sumVerts, sumMeshes;
+	static uint32 prevQpu, prevCpu, prevPre, prevPreMod, prevNonPreMod, prevScaled;
+	const RwMiniStats *s = &miniRenderStats.last;
+
+	frames++;
+	sumDrawUs += s->drawUs;
+	sumCalls  += s->drawCalls;
+	sumVerts  += s->verts;
+	sumMeshes += s->meshes;
+	if(frames < 300)
+		return;
+
+	miniLog("mini: stats frames=%d avgDrawUs=%d avgCalls=%d avgVerts=%d avgMeshes=%d "
+	        "qpu=%d cpuLit=%d pre=%d preMod=%d mod=%d scaled=%d",
+	        (int)frames,
+	        (int)(sumDrawUs / frames),
+	        (int)(sumCalls / frames),
+	        (int)(sumVerts / frames),
+	        (int)(sumMeshes / frames),
+	        (int)(miniQpuAtomics - prevQpu),
+	        (int)(miniCpuLitAtomics - prevCpu),
+	        (int)(miniCpuPrelitAtomics - prevPre),
+	        (int)(miniCpuPrelitModAtomics - prevPreMod),
+	        (int)(miniCpuNonPrelitModAtomics - prevNonPreMod),
+	        (int)(miniCpuScaledAtomics - prevScaled));
+	prevQpu = miniQpuAtomics;
+	prevCpu = miniCpuLitAtomics;
+	prevPre = miniCpuPrelitAtomics;
+	prevPreMod = miniCpuPrelitModAtomics;
+	prevNonPreMod = miniCpuNonPrelitModAtomics;
+	prevScaled = miniCpuScaledAtomics;
+	frames = sumDrawUs = sumCalls = sumVerts = sumMeshes = 0;
+}
+
 void
 showRaster(Raster *raster, uint32 flags)
 {
 	// Frame boundary: publish the frame just drawn, then clear the per-frame
 	// fields so the next frame accumulates from zero. Single-threaded (the
 	// render thread writes, the game thread reads at frame end), so no locking.
-	if(miniStatsEnabled)
+	if(miniStatsEnabled){
 		miniStatsPublish(&miniRenderStats);
+		logMiniStatsWindow();
+	}
 	// mglSwitchDisplay() unlocks the hardware and flips; re-lock afterwards so
 	// the next frame / any texture upload stays locked.
 	mglSwitchDisplay();

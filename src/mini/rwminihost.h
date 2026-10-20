@@ -69,6 +69,24 @@ typedef struct RwMiniOptions {
 	int miniLight;		/* CPU per-vertex LIGHT shading */
 	int matfx;		/* MatFX ENVMAP reflection pass */
 	int windowed;		/* open on the Workbench screen */
+
+	/* QPU fixed-function lighting (GL_LIGHTING + GL_NORMAL_ARRAY). Appended
+	 * after the existing fields: the struct is copied by value through
+	 * rwminiSetOptions(), so nothing before them may move. Each switch is
+	 * independent so the CPU path stays the A/B baseline and a prelit step can
+	 * be reverted without touching the non-prelit path.
+	 *
+	 * miniLightQpu: non-prelit LIGHT geometry, exact.
+	 * miniLightQpuPrelit: additionally opaque non-MODULATE prelit geometry via
+	 *     GL_COLOR_MATERIAL = GL_EMISSION (exact for alpha 255); requires
+	 *     miniLightQpu.
+	 * miniLightQpuPrelitModulate: the MODULATE prelit visual prototype (tinted
+	 *     scratch base*matColor); requires miniLightQpuPrelit and is not
+	 *     bit-exact because GL clamps after the material multiply while the CPU
+	 *     path clamps the light sum before it. */
+	int miniLightQpu;
+	int miniLightQpuPrelit;
+	int miniLightQpuPrelitModulate;
 } RwMiniOptions;
 
 /* Install the host's options (copied). Pass nil to restore the defaults. Must
