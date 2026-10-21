@@ -25,16 +25,14 @@
 namespace rw {
 namespace mini {
 
-// QPU A/B coverage counters (diagnostic only). Incremented once per world
+// CPU lighting coverage counters (diagnostic only). Incremented once per world
 // atomic while miniStatsEnabled; mini.cpp's showRaster logs the deltas every
 // 300 frames with the per-frame drawUs/call/vert averages. Kept out of
 // RwMiniStats, whose 60-byte layout is pinned by the host test.
-uint32 miniQpuAtomics;
 uint32 miniCpuLitAtomics;
 uint32 miniCpuPrelitAtomics;	// CPU-lit, PRELIT, !MODULATE
 uint32 miniCpuPrelitModAtomics;	// CPU-lit, PRELIT, MODULATE
 uint32 miniCpuNonPrelitModAtomics;	// CPU-lit, !PRELIT, MODULATE
-uint32 miniCpuScaledAtomics;	// CPU-lit with a non-rigid LTM (overlaps above)
 
 // ---------------------------------------------------------------------------
 // Per-frame distinct-texture probe (RwMiniOptions::texUniq, off by default).
@@ -371,12 +369,10 @@ meshNeedsBlend(InstanceData *inst, Material *m)
 }
 
 // ---------------------------------------------------------------------------
-// QPU lighting helpers are defined after arrayGeometryFits(), because they
-// depend on the array-path budget; defaultInstanceCB (above that point) needs
-// only the "does this geometry want the normal attribute" decision.
+// The array-path budget is defined after defaultInstanceCB, which only needs
+// the forward declaration here.
 // ---------------------------------------------------------------------------
 static bool arrayGeometryFits(InstanceDataHeader *header);
-static bool qpuWanted(Geometry *geo, InstanceDataHeader *header);
 
 // ---------------------------------------------------------------------------
 // CPU per-vertex lighting (LIGHT geometry)
@@ -384,9 +380,7 @@ static bool qpuWanted(Geometry *geo, InstanceDataHeader *header);
 // GTA:VC buildings are TRISTRIP|POS|TEX|NORMALS|LIGHT, so they relied on
 // real-time ambient+directional lighting that the MINI backend never
 // implemented (it renders them as texture*white). Compute the lighting here and
-// feed it through the normal colour path. Gate: RwMiniOptions::miniLight (on by
-// default) so a build can roll back to the unlit baseline; see minilight.h for
-// the math.
+// feed it through the normal colour path. See minilight.h for the math.
 
 // LIGHT geometry is shaded at runtime, mirroring librw's GL3 default shader:
 //     color = clamp(base + ambient + sum(dir) max(0,dot(N,-dir))) * matColor
@@ -403,11 +397,7 @@ static bool qpuWanted(Geometry *geo, InstanceDataHeader *header);
 static bool
 geoNeedsLitColor(uint32 flags)
 {
-	if(!(flags & Geometry::LIGHT))
-		return false;
-	if(!rwminiGetOptions()->miniLight)
-		return false;
-	return true;
+	return (flags & Geometry::LIGHT) != 0;
 }
 
 // Per-atomic lit colours. The result depends on the atomic's LTM, so a single
@@ -771,11 +761,6 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	bool isPrelit = !!(geo->flags & Geometry::PRELIT);
 	bool isLit = geoNeedsLitColor(geo->flags);
 	bool needsColor = isPrelit || isLit;
-	// Normals are needed only by the QPU fixed-function path (the CPU lighting
-	// pass reads geo->morphTargets[0].normals directly). When the option is off
-	// the attribute list and stride are byte-identical to the old layout, so a
-	// QPU-off build keeps the existing vertex bandwidth.
-	bool wantNormals = !reinstance && qpuWanted(geo, header);
 
 	// The draw-sort merge collapses inst[] in place, so a reinstance pass must
 	// first restore the original per-mesh ranges from the mesh header.
@@ -798,8 +783,7 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		a++;
 
 		// vertex colours: prelit baked colours, and/or the slot the CPU
-		// lighting pass fills for LIGHT geometry (normals themselves are only
-		// consumed by computeMiniLitColors; MiniGL has no normal array).
+		// lighting pass fills for LIGHT geometry.
 		if(needsColor){
 			a->index = ATTRIB_COLOR;
 			a->size = 4;
@@ -807,19 +791,6 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 			a->normalized = 1;
 			a->offset = stride;
 			stride += 4;
-			a++;
-		}
-
-		// object-space normals for QPU lighting. Placed after the colour slot
-		// and before the texcoords so the CPU lighting/immediate paths keep
-		// their existing offsets when the attribute is absent.
-		if(wantNormals){
-			a->index = ATTRIB_NORMAL;
-			a->size = 3;
-			a->type = 0;
-			a->normalized = 0;
-			a->offset = stride;
-			stride += 12;
 			a++;
 		}
 
@@ -894,23 +865,11 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		header->litAtomic = nil;
 	}
 
-	// QPU normals. Uploaded once at instancing and again only when the geometry
-	// owner locked normals. A normal edit also changes the input of the CPU
-	// fallback (computeMiniLitColors reads the same array), so invalidate the
-	// per-atomic lit cache through litEpoch even when QPU is off.
+	// A normal edit changes the input of the CPU lighting pass, so invalidate
+	// the per-atomic lit cache through the geometry serial.
 	{
 		bool normalEdit = reinstance &&
 			(geo->lockedSinceInst & Geometry::LOCKNORMALS) != 0;
-		bool uploadNormals = reinstance ? normalEdit : wantNormals;
-		if(uploadNormals && geo->morphTargets && geo->morphTargets[0].normals){
-			for(a = attribs; a != attribs + header->numAttribs; a++)
-				if(a->index == ATTRIB_NORMAL)
-					break;
-			if(a != attribs + header->numAttribs)
-				instV3d(VERT_FLOAT3, verts + a->offset,
-					geo->morphTargets[0].normals,
-					header->totalNumVertex, a->stride);
-		}
 		if(normalEdit){
 			header->litStamp = 0;
 			header->litAtomic = nil;
@@ -1008,318 +967,6 @@ arrayGeometryFits(InstanceDataHeader *header)
 		return false;
 	}
 	return true;
-}
-
-// ---------------------------------------------------------------------------
-// QPU fixed-function lighting eligibility and state
-//
-// The QPU path feeds object-space normals to GL_LIGHTING through
-// GL_NORMAL_ARRAY. The CPU lighting math in minilight.h is the reference:
-//     colour = clamp(ambient + sum max(0,dot(N,-dir))) * matColor
-// GL applies the same ambient/diffuse terms in eye space. glLightfv(GL_POSITION)
-// transforms its argument by the modelview in force at call time, so passing the
-// collected object-space direction after setWorldMatrix() makes the modelview
-// transform and the shader's inverse-transpose normal transform cancel, scale
-// included. That is why the light direction is not converted to world space
-// here: it is already the model-space M^T * d that gatherMiniLights produced.
-//
-// Scope is deliberately narrow. Every condition below mirrors the CPU path's
-// assumptions, and anything that fails keeps the existing CPU (or unlit) path:
-//   - client arrays only (immediate mode is the rollback path),
-//   - arrayGeometryFits() (the library's absolute-index budget),
-//   - object-space normals present,
-//   - non-prelit exact: !PRELIT && !MODULATE,
-//   - prelit: all mesh spans opaque; !MODULATE for step 1, MODULATE only with
-//     the PRELIT_MODULATE visual prototype,
-//   - allowQpu: MatFX passes false because its env pass reads the CPU-lit colour
-//     slot (see matfxEnvPass).
-// Locked arrays are supported: HW Phase 0b (2) confirmed that glLockArrays
-// gathers GL_NORMAL_ARRAY for both a whole-geometry lock and a
-// drawLockedWindows-style window.
-// ---------------------------------------------------------------------------
-
-static bool
-qpuHasNormalAttrib(InstanceDataHeader *header)
-{
-	for(int32 i = 0; i < header->numAttribs; i++)
-		if(header->attribDesc[i].index == ATTRIB_NORMAL)
-			return true;
-	return false;
-}
-
-// The library normalises the directional light (HW Phase 0b: a 0.5 uniform
-// scale produced the scale-1 result), while the CPU reference applies M^T*d
-// including scale. A non-uniform scale or shear also changes the inverse-
-// transpose normal transform. Accept only a rigid LTM (unit-length orthogonal
-// basis, reflections allowed) so QPU and CPU agree exactly; scaled atomics stay
-// on the CPU.
-static bool
-ltmIsRigid(const Matrix *m)
-{
-	const float lenLo = 0.995f, lenHi = 1.005f;	// squared lengths
-	const float dotEps = 0.01f;
-	float r2 = m->right.x*m->right.x + m->right.y*m->right.y + m->right.z*m->right.z;
-	float u2 = m->up.x*m->up.x + m->up.y*m->up.y + m->up.z*m->up.z;
-	float a2 = m->at.x*m->at.x + m->at.y*m->at.y + m->at.z*m->at.z;
-	float ru = m->right.x*m->up.x + m->right.y*m->up.y + m->right.z*m->up.z;
-	float ra = m->right.x*m->at.x + m->right.y*m->at.y + m->right.z*m->at.z;
-	float ua = m->up.x*m->at.x + m->up.y*m->at.y + m->up.z*m->at.z;
-	if(r2 < lenLo || r2 > lenHi) return false;
-	if(u2 < lenLo || u2 > lenHi) return false;
-	if(a2 < lenLo || a2 > lenHi) return false;
-	if(ru < -dotEps || ru > dotEps) return false;
-	if(ra < -dotEps || ra > dotEps) return false;
-	if(ua < -dotEps || ua > dotEps) return false;
-	return true;
-}
-
-// Decide at instancing time whether the interleaved normal attribute is needed.
-// For prelit geometry this is conservative: the per-mesh opacity test happens in
-// the render path, which falls back to the CPU for alpha-varying meshes.
-static bool
-qpuWanted(Geometry *geo, InstanceDataHeader *header)
-{
-	const RwMiniOptions *o = rwminiGetOptions();
-	uint32 flags = geo->flags;
-	if(!o->miniLight || !o->vertexArrays || !arrayGeometryFits(header))
-		return false;
-	if(!(flags & Geometry::LIGHT) || !(flags & Geometry::NORMALS))
-		return false;
-	if(geo->morphTargets == nil || geo->morphTargets[0].normals == nil)
-		return false;
-	if(flags & Geometry::PRELIT){
-		if(!o->miniLightQpu || !o->miniLightQpuPrelit)
-			return false;
-		if((flags & Geometry::MODULATE) && !o->miniLightQpuPrelitModulate)
-			return false;
-		return true;
-	}
-	return o->miniLightQpu && !(flags & Geometry::MODULATE);
-}
-
-static bool
-qpuNonPrelitEligible(Geometry *geo, InstanceDataHeader *header, bool allowQpu)
-{
-	if(!allowQpu)
-		return false;
-	const RwMiniOptions *o = rwminiGetOptions();
-	uint32 flags = geo->flags;
-	if(!o->miniLight || !o->miniLightQpu)
-		return false;
-	if(!(flags & Geometry::LIGHT) || !(flags & Geometry::NORMALS))
-		return false;
-	if(flags & (Geometry::PRELIT|Geometry::MODULATE))
-		return false;
-	if(geo->morphTargets == nil || geo->morphTargets[0].normals == nil)
-		return false;
-	if(!o->vertexArrays || !arrayGeometryFits(header))
-		return false;
-	return qpuHasNormalAttrib(header);
-}
-
-static bool
-qpuPrelitEligible(Geometry *geo, InstanceDataHeader *header, bool allowQpu)
-{
-	if(!allowQpu)
-		return false;
-	const RwMiniOptions *o = rwminiGetOptions();
-	uint32 flags = geo->flags;
-	if(!o->miniLight || !o->miniLightQpu || !o->miniLightQpuPrelit)
-		return false;
-	if(!(flags & Geometry::PRELIT) || !(flags & Geometry::LIGHT) ||
-	   !(flags & Geometry::NORMALS))
-		return false;
-	if((flags & Geometry::MODULATE) && !o->miniLightQpuPrelitModulate)
-		return false;
-	if(geo->morphTargets == nil || geo->morphTargets[0].normals == nil ||
-	   geo->colors == nil)
-		return false;
-	if(!o->vertexArrays || !arrayGeometryFits(header))
-		return false;
-	if(!qpuHasNormalAttrib(header))
-		return false;
-	// GL lit alpha is the material diffuse alpha, so only an all-opaque geometry
-	// reproduces the CPU result (which carries the baked prelit alpha).
-	for(uint32 i = 0; i < header->numMeshes; i++)
-		if(header->inst[i].vertexAlpha)
-			return false;
-	return true;
-}
-
-// Uploaded light-state cache: hash of the eye-space light actually installed by
-// GL_POSITION, plus the view serial. Positions are uploaded under an identity
-// modelview, so the stored direction is
-//     L_eye = -V * (W * d_obj)
-// where W is the GL world matrix built from the LTM and d_obj is the
-// object-space light direction from gatherMiniLights (d_obj = W^T*d_world).
-// Hashing L_eye instead of the object-space direction plus the whole LTM lets
-// every atomic with the same world light and view share one upload: orthonormal
-// and equal-uniform-scale LTMs all produce the same L_eye, while non-uniform
-// scale and mirroring change it and re-upload correctly.
-static uint32 qpuLightStamp;
-static uint32 qpuLightSerial;
-
-// W * d_obj. W's columns are the LTM's right/up/at vectors.
-static inline void
-qpuWorldLightDir(float out[3], const MiniDirLight *l, const Matrix *ltm)
-{
-	out[0] = ltm->right.x*l->dx + ltm->up.x*l->dy + ltm->at.x*l->dz;
-	out[1] = ltm->right.y*l->dx + ltm->up.y*l->dy + ltm->at.y*l->dz;
-	out[2] = ltm->right.z*l->dx + ltm->up.z*l->dy + ltm->at.z*l->dz;
-}
-
-static uint32
-qpuLightStateHash(const MiniLightState *ls, const float eye[][3])
-{
-	uint32 h = 2166136261u;
-	h = (h ^ (uint32)(int32)(ls->ambR*255.0f + 0.5f)) * 16777619u;
-	h = (h ^ (uint32)(int32)(ls->ambG*255.0f + 0.5f)) * 16777619u;
-	h = (h ^ (uint32)(int32)(ls->ambB*255.0f + 0.5f)) * 16777619u;
-	h = (h ^ (uint32)ls->numDir) * 16777619u;
-	for(int i = 0; i < ls->numDir; i++){
-		const MiniDirLight *l = &ls->dir[i];
-		h = (h ^ (uint32)(int32)(eye[i][0]*127.0f + 0.5f)) * 16777619u;
-		h = (h ^ (uint32)(int32)(eye[i][1]*127.0f + 0.5f)) * 16777619u;
-		h = (h ^ (uint32)(int32)(eye[i][2]*127.0f + 0.5f)) * 16777619u;
-		h = (h ^ (uint32)(int32)(l->r*255.0f + 0.5f)) * 16777619u;
-		h = (h ^ (uint32)(int32)(l->g*255.0f + 0.5f)) * 16777619u;
-		h = (h ^ (uint32)(int32)(l->b*255.0f + 0.5f)) * 16777619u;
-	}
-	return h ? h : 1u;
-}
-
-static void
-qpuApplyLights(const MiniLightState *ls, const Matrix *ltm)
-{
-	float32 view[16];
-	float eye[MINI_MAX_DIR_LIGHTS][3];
-	getViewMatrix(view);
-
-	// L_eye = -V * (W * d_obj): the direction to the light in eye space.
-	for(int i = 0; i < ls->numDir; i++){
-		float e[3];
-		qpuWorldLightDir(e, &ls->dir[i], ltm);
-		eye[i][0] = -(view[0]*e[0] + view[4]*e[1] + view[8]*e[2]);
-		eye[i][1] = -(view[1]*e[0] + view[5]*e[1] + view[9]*e[2]);
-		eye[i][2] = -(view[2]*e[0] + view[6]*e[1] + view[10]*e[2]);
-	}
-
-	uint32 h = qpuLightStateHash(ls, eye);
-	if(qpuLightStamp == h && qpuLightSerial == miniViewSerial)
-		return;
-
-	static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-	float amb[4] = { ls->ambR, ls->ambG, ls->ambB, 1.0f };
-	glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
-
-	// Upload eye-space directions under identity. The outer modelview (view *
-	// world) is restored before drawing; the stored light is then valid for any
-	// world matrix in this view, which is what makes the cache shareable.
-	glPushMatrix();
-	glLoadIdentity();
-
-	int i;
-	for(i = 0; i < ls->numDir; i++){
-		const MiniDirLight *l = &ls->dir[i];
-		float diff[4] = { l->r, l->g, l->b, 1.0f };
-		float pos[4] = { eye[i][0], eye[i][1], eye[i][2], 0.0f };
-		GLenum gl = (GLenum)(GL_LIGHT0 + i);
-		glLightfv(gl, GL_AMBIENT, zero4);
-		glLightfv(gl, GL_DIFFUSE, diff);
-		glLightfv(gl, GL_SPECULAR, zero4);
-		glLightfv(gl, GL_POSITION, pos);
-		glEnable(gl);
-	}
-	glPopMatrix();
-
-	for(; i < MINI_MAX_DIR_LIGHTS; i++)
-		glDisable((GLenum)(GL_LIGHT0 + i));
-
-	qpuLightStamp = h;
-	qpuLightSerial = miniViewSerial;
-}
-
-// Per-mesh material. Non-prelit and prelit step 1 use white (GL3's setMaterial
-// also substitutes white for non-MODULATE), which makes the light terms exactly
-// the CPU terms. The MODULATE prelit prototype passes the material RGB; its
-// alpha stays 1 because the CPU prelit path keeps the baked alpha and the
-// prototype only admits all-opaque geometry.
-static void
-qpuSetMaterial(const RGBA *tint)
-{
-	float m[4];
-	if(tint){
-		m[0] = tint->red   * (1.0f/255.0f);
-		m[1] = tint->green * (1.0f/255.0f);
-		m[2] = tint->blue  * (1.0f/255.0f);
-		m[3] = 1.0f;
-	}else{
-		m[0] = m[1] = m[2] = m[3] = 1.0f;
-	}
-	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, m);
-}
-
-static void
-qpuSetMaterialCommon(void)
-{
-	static const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-	glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, zero4);
-	glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, zero4);
-}
-
-// Grow-only tinted base colours for the MODULATE prelit prototype
-// (base * matColor). A global scratch is safe because each mesh fills the
-// vertices it references immediately before drawing them, and a vertex shared
-// by two differently-tinted ranges is drawn once under each tint in turn.
-static uint8 *qpuTintCol;
-static uint32 qpuTintCap;
-
-static uint8*
-qpuTintEnsure(uint32 n)
-{
-	if(qpuTintCol && n <= qpuTintCap)
-		return qpuTintCol;
-	if(qpuTintCol){
-		rwFree(qpuTintCol);
-		qpuTintCol = nil;
-		qpuTintCap = 0;
-	}
-	qpuTintCol = rwNewT(uint8, n*4, MEMDUR_GLOBAL);
-	if(qpuTintCol)
-		qpuTintCap = n;
-	return qpuTintCol;
-}
-
-static void
-qpuFillTint(Geometry *geo, uint8 *dst, InstanceData *inst, const uint16 *idx,
-            uint32 matPacked)
-{
-	uint32 mr = (matPacked >> 24) & 0xFF;
-	uint32 mg = (matPacked >> 16) & 0xFF;
-	uint32 mb = (matPacked >> 8) & 0xFF;
-	// Fill by index range for merged draw-sort entries (their span can cover
-	// vertices owned by another material), matching storeLitColors.
-	if(inst->merged){
-		for(uint32 i = 0; i < inst->numIndex; i++){
-			uint32 vi = idx[i];
-			const RGBA *c = &geo->colors[vi];
-			uint8 *d = dst + vi*4;
-			d[0] = (uint8)(c->red  *mr / 255);
-			d[1] = (uint8)(c->green*mg / 255);
-			d[2] = (uint8)(c->blue *mb / 255);
-			d[3] = c->alpha;
-		}
-	}else{
-		for(int32 i = 0; i < inst->numVertices; i++){
-			uint32 vi = (uint32)inst->minVert + (uint32)i;
-			const RGBA *c = &geo->colors[vi];
-			uint8 *d = dst + vi*4;
-			d[0] = (uint8)(c->red  *mr / 255);
-			d[1] = (uint8)(c->green*mg / 255);
-			d[2] = (uint8)(c->blue *mb / 255);
-			d[3] = c->alpha;
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1437,10 +1084,8 @@ arraySkinPosEnsure(uint32 numVerts)
 	return arraySkinPos;
 }
 
-// allowQpu is false for the MatFX pipeline: its env pass reads the CPU-lit
-// colour slot, so the base pass must keep filling it.
 static void
-defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
+defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 {
 	Geometry *geo = atomic->geometry;
 	uint32 flags = geo->flags;
@@ -1462,14 +1107,13 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 
 	// Attribute offsets in the interleaved vertex buffer (built by
 	// defaultInstanceCB); position is always first.
-	uint32 posOff = 0, colOff = 0, texOff = 0, normOff = 0;
-	bool hasCol = false, hasTex = false, hasNormal = false;
+	uint32 posOff = 0, colOff = 0, texOff = 0;
+	bool hasCol = false, hasTex = false;
 	for(AttribDesc *a = header->attribDesc; a != header->attribDesc + header->numAttribs; a++){
 		switch(a->index){
 		case ATTRIB_POS:        posOff = a->offset; break;
 		case ATTRIB_COLOR:      colOff = a->offset; hasCol = true; break;
 		case ATTRIB_TEXCOORDS0: texOff = a->offset; hasTex = true; break;
-		case ATTRIB_NORMAL:     normOff = a->offset; hasNormal = true; break;
 		}
 	}
 
@@ -1482,58 +1126,12 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 	// re-stored only when it does not already hold this atomic's colours.
 	bool isLit = geoNeedsLitColor(flags);
 	bool needsColor = isPrelit || isLit;
-	// Decided once and used for both the QPU eligibility test and the path
-	// selection below, so a QPU decision can never land in the immediate
-	// fallback without CPU-lit colours.
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header);
-	bool rigid = ltmIsRigid(ltm);
-	bool qpu = false;
-	bool qpuModulate = false;
 	MiniLightState ls;
 	bool storeColors = false;
 	uint32 litH = 0;
 
-	// QPU first: when it is eligible the CPU light loop and both lit-colour
-	// caches are skipped entirely. The QPU branch reads normals from the
-	// interleaved vertex buffer and never touches atomic->litColors or
-	// header->litStamp/litAtomic, so a geometry shared with a CPU-lit atomic
-	// (MatFX, prelit fallback) cannot inherit stale or clobbered colours.
 	if(isLit){
-		bool eligible = hasNormal && useArrays && rigid &&
-			(isPrelit ? qpuPrelitEligible(geo, header, allowQpu)
-			          : qpuNonPrelitEligible(geo, header, allowQpu));
-		// The MODULATE prelit prototype needs the tinted scratch before it can
-		// commit to the QPU path; an allocation failure keeps the CPU path.
-		if(eligible && isPrelit && (flags & Geometry::MODULATE) &&
-		   qpuTintEnsure(header->totalNumVertex) == nil)
-			eligible = false;
-		if(eligible){
-			if(!gatherMiniLights(atomic, &ls)){
-				// No world: keep the opaque white baseline rather than black.
-				isLit = false;
-			}else if(ls.numDir <= 1){
-				// Phase 0b found that this library variant applies only one
-				// directional light; multi-light geometry keeps the CPU path
-				// (the block below re-gathers) until the limit is raised.
-				qpu = true;
-				qpuModulate = isPrelit && (flags & Geometry::MODULATE) != 0;
-				// Announce each QPU mode once: the first draw is often
-				// non-prelit, so a single flag hid whether prelit ever engaged.
-				static bool announced[3] = { false, false, false };
-				int mode = qpuModulate ? 2 : (isPrelit ? 1 : 0);
-				if(!announced[mode]){
-					announced[mode] = true;
-					miniLog("mini: QPU lighting on: mode=%s ambient=%d,%d,%d dirs=%d",
-					        mode == 2 ? "prelit-modulate" :
-					        (mode == 1 ? "prelit" : "nonprelit"),
-					        (int)(ls.ambR*1000.0f), (int)(ls.ambG*1000.0f),
-					        (int)(ls.ambB*1000.0f), (int)ls.numDir);
-				}
-			}
-		}
-	}
-
-	if(!qpu && isLit){
 		if(!gatherMiniLights(atomic, &ls)){
 			// No world: keep the opaque white baseline rather than black.
 			isLit = false;
@@ -1568,7 +1166,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 		// never write lit colours over the position attribute.
 		isLit = false;
 	}
-	if(!qpu && isLit){
+	if(isLit){
 		if(header->litStamp != litH || header->litAtomic != (void*)atomic){
 			storeColors = true;
 			header->litStamp = litH;
@@ -1576,21 +1174,15 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 		}
 	}
 
-	if(prof){
-		if(qpu)
-			miniQpuAtomics++;
-		else if(isLit){
-			miniCpuLitAtomics++;
-			if(isPrelit){
-				if(flags & Geometry::MODULATE)
-					miniCpuPrelitModAtomics++;
-				else
-					miniCpuPrelitAtomics++;
-			}else if(flags & Geometry::MODULATE)
-				miniCpuNonPrelitModAtomics++;
-			if(!rigid)
-				miniCpuScaledAtomics++;
-		}
+	if(prof && isLit){
+		miniCpuLitAtomics++;
+		if(isPrelit){
+			if(flags & Geometry::MODULATE)
+				miniCpuPrelitModAtomics++;
+			else
+				miniCpuPrelitAtomics++;
+		}else if(flags & Geometry::MODULATE)
+			miniCpuNonPrelitModAtomics++;
 	}
 
 	// minigl.library 29.x implements the client-array/indexed path
@@ -1601,44 +1193,12 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 	// RwMiniOptions::vertexArrays=0 forces the immediate fallback. (Verified on
 	// real PiStorm3D HW: GL_VERSION 1.1, glGetError clean, geometry renders.)
 	if(useArrays){
-		if(qpu){
-			// qpuApplyLights computes the eye-space direction from this
-			// atomic's LTM and uploads it under an identity modelview, so the
-			// stored light is independent of the world transform and can be
-			// shared by every atomic in the same view.
-			qpuApplyLights(&ls, ltm);
-			glEnable(GL_LIGHTING);
-			if(isPrelit){
-				// Track the baked colours as emission: result = base + ambient
-				// + sum, exactly the CPU prelit result for opaque geometry.
-				glEnable(GL_COLOR_MATERIAL);
-				glColorMaterial(GL_FRONT_AND_BACK, GL_EMISSION);
-			}else{
-				glDisable(GL_COLOR_MATERIAL);
-			}
-			qpuSetMaterialCommon();
-			glEnableClientState(GL_NORMAL_ARRAY);
-			glNormalPointer(GL_FLOAT, (GLsizei)stride, vb + normOff);
-		}
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
-		if(qpu && isPrelit){
-			// Never point at the interleaved colour slot here: a CPU-lit atomic
-			// sharing this geometry may have overwritten it with lit colours.
-			// Step 1 reads the untouched baked colours directly; step 2 reads
-			// the per-mesh tinted scratch (base*matColor).
-			glEnableClientState(GL_COLOR_ARRAY);
-			if(qpuModulate)
-				glColorPointer(4, GL_UNSIGNED_BYTE, 4, qpuTintCol);
-			else
-				glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(RGBA), geo->colors);
-		}else if(!qpu && needsColor && hasCol){
+		if(needsColor && hasCol){
 			glEnableClientState(GL_COLOR_ARRAY);
 			glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
 		}else{
-			// Non-prelit QPU ignores vertex colour (material is white), so leave
-			// the array off: the interleaved slot may hold another atomic's lit
-			// colours and gathering it would be pure bandwidth.
 			glDisableClientState(GL_COLOR_ARRAY);
 		}
 		if(hasTex){
@@ -1671,16 +1231,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 		while(an--){
 			Material *m = ainst->material;
 			uint32 mc = materialPackedRGBA(flags, m->color);
-			if(qpu){
-				// Material ambient/diffuse is the only per-mesh light state.
-				// White for non-prelit and prelit step 1; matColor RGB (alpha 1)
-				// for the MODULATE prelit prototype.
-				if(!haveMat || mc != lastMat){
-					qpuSetMaterial(qpuModulate ? &m->color : nil);
-					lastMat = mc;
-					haveMat = true;
-				}
-			}else if(!haveMat || mc != lastMat){
+			if(!haveMat || mc != lastMat){
 				setMaterial(flags, m->color, m->surfaceProps);
 				lastMat = mc;
 				haveMat = true;
@@ -1696,9 +1247,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 				lastBlend = blend;
 			}
 			const uint16 *idx = (uint16*)header->indexBuffer + ainst->offset/2;
-			if(qpuModulate)
-				qpuFillTint(geo, qpuTintCol, ainst, idx, mc);
-			if(!qpu && isLit && storeColors)
+			if(isLit && storeColors)
 				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, idx, mc, isPrelit);
 			if(lockWin && header->primType == GL_TRIANGLES)
 				drawLockedWindows(idx, (int32)ainst->numIndex);
@@ -1711,15 +1260,6 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 
 		if(!lockWin && rwminiGetOptions()->lockArrays)
 			glUnlockArrays();
-
-		if(qpu){
-			// Leaving lighting or the normal array enabled would corrupt the
-			// next CPU-lit / 2D draw in the frame.
-			glDisableClientState(GL_NORMAL_ARRAY);
-			glDisable(GL_LIGHTING);
-			if(isPrelit)
-				glDisable(GL_COLOR_MATERIAL);
-		}
 
 		// Leave no client-array state set for the later 2D pass.
 		glDisableClientState(GL_VERTEX_ARRAY);
@@ -1783,7 +1323,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowQpu)
 void
 defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 {
-	defaultRenderCBImpl(atomic, header, true);
+	defaultRenderCBImpl(atomic, header);
 }
 
 ObjPipeline*
@@ -1834,9 +1374,6 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	bool isPrelit = !!(flags & Geometry::PRELIT);
 	// Skinned lighting would need skinned normals, which the MINI skin path
 	// does not compute; keep prelit colours and the previous unlit behaviour.
-	// A QPU normal attribute may exist in the interleaved buffer (allocated by
-	// defaultInstanceCB before the pipeline was known); it is simply unused
-	// here. Skinned QPU is a separately gated Phase 2 prototype.
 	bool needsColor = isPrelit;
 	uint32 stride = header->numAttribs ? header->attribDesc[0].stride : 0;
 	uint8 *vb = header->vertexBuffer;
@@ -2149,9 +1686,7 @@ matfxEnsureScratch(uint32 n)
 }
 
 // NOTE: the modulated colour is read from the interleaved slot (vb + colOff),
-// which defaultRenderCBImpl fills only on its CPU lighting path. MatFX must
-// therefore keep allowQpu=false; lighting this pass with GL instead is the
-// separately gated Phase 2 prototype (see the plan), not a Phase 1 change.
+// which defaultRenderCBImpl fills on its CPU lighting path.
 static void
 matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 {
@@ -2337,10 +1872,8 @@ void
 matfxRenderCB(Atomic *atomic, InstanceDataHeader *header)
 {
 	// The env pass below reads the CPU-lit colour from the interleaved slot
-	// (vb + colOff), so the base pass must stay on the CPU: a QPU base draw
-	// never fills that slot and the reflection would multiply the white
-	// baseline instead of the lit colour.
-	defaultRenderCBImpl(atomic, header, false);
+	// (vb + colOff), so draw the base pass normally to fill it.
+	defaultRenderCBImpl(atomic, header);
 	matfxEnvPass(atomic, header);
 }
 

@@ -177,7 +177,19 @@ Geometry::streamRead(Stream *stream)
 			stream->read32(m->vertices, 3*geo->numVertices*4);
 		if(hasNormals)
 			stream->read32(m->normals, 3*geo->numVertices*4);
+		else if(m->normals){
+			// Some DFFs (mods/malformed files) set Geometry::NORMALS but omit
+			// the array. addMorphTargets allocated the buffer from the flag, so
+			// drop the pointer instead of letting the CPU light loop consume
+			// uninitialised normals. The retail gta3.img has no such geometry
+			// (tests/amigaos/scan_dff_normals.py).
+			m->normals = nil;
+		}
 	}
+	// Lighting uses morph target 0; the flag must not claim normals that are
+	// not there.
+	if(geo->morphTargets != nil && geo->morphTargets[0].normals == nil)
+		geo->flags &= ~Geometry::NORMALS;
 
 	if(!findChunk(stream, ID_MATLIST, nil, nil)){
 		RWERROR((ERR_CHUNK, "MATLIST"));

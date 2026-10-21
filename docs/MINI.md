@@ -33,8 +33,9 @@ provides **weak** defaults, so librw builds and links standalone:
 - `rwminiHostFopen` -- weak default is the C library's `fopen`.
 - `RwMiniOptions` / `rwminiSetOptions` -- the render-path feature switches
   (`vertexArrays`, `lockArrays`, `lockWin`, `motionBlur`, `drawSort`, `texUniq`,
-  `miniLight`, `matfx`, `windowed`). An application supplies strong definitions
-  and calls `rwminiSetOptions()` before opening the device.
+  `matfx`, `windowed`; CPU per-vertex LIGHT shading is unconditional). An
+  application supplies strong definitions and calls `rwminiSetOptions()` before
+  opening the device.
 
 There are no application types or symbols in the backend: `amiga_boot_*`-style
 hooks and all profiler/timing hooks are gone.
