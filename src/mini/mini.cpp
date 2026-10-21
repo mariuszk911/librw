@@ -106,8 +106,9 @@ static uint32 fogColor = 0xFFFFFFFF;
 static uint32 cullMode = CULLNONE;
 static uint32 alphaTestFunc = ALPHAALWAYS;
 static uint32 alphaTestRef = 0;
-static uint8 addressU, addressV;
-static uint8 filterMode;
+static uint8 addressU = Texture::WRAP;
+static uint8 addressV = Texture::WRAP;
+static uint8 filterMode = Texture::LINEAR;
 static uint32 whiteTex;
 
 // Mirrors of the GL state MiniGL does not cache itself. Each is only re-issued
@@ -347,6 +348,45 @@ applyTextureEnable(void)
 // Texture binding
 // ---------------------------------------------------------------------------
 
+// MiniGL stores wrap/filter per texture object, but RenderWare exposes them as
+// stage state: a TEXTURERASTER bind must inherit whatever was set by
+// TEXTUREADDRESS/FILTER, and setTexture resets the stage from the texture.
+// Applying only the texture's creation-time parameters left raster-bind users
+// (CSprite2d and friends) on GL_REPEAT even when the frontend asked for CLAMP.
+static void
+applyTextureState(MiniRaster *ras)
+{
+	if(ras == nil)
+		return;
+
+	if(ras->filterMode != filterMode){
+		ras->filterMode = filterMode;
+		if(ras->numLevels > 1)
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterMapMip[filterMode]);
+		else
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterMapNoMip[filterMode]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filterMapNoMip[filterMode]);
+	}
+	if(ras->addressU != addressU){
+		ras->addressU = addressU;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, addressMap[addressU]);
+	}
+	if(ras->addressV != addressV){
+		ras->addressV = addressV;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, addressMap[addressV]);
+	}
+}
+
+static void
+applyCurrentTextureState(void)
+{
+	if(currentTextureRaster == nil)
+		return;
+	MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
+	if(ras->texid != 0)
+		applyTextureState(ras);
+}
+
 void
 setTexture(int32 stage, Texture *tex)
 {
@@ -365,29 +405,11 @@ setTexture(int32 stage, Texture *tex)
 	if(miniStatsEnabled)
 		miniRenderStats.cur.texBinds++;
 
-	uint32 filter = tex->getFilter();
-	if(filter != ras->filterMode){
-		ras->filterMode = filter;
-		if(ras->numLevels > 1)
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterMapMip[filter]);
-		else
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filterMapNoMip[filter]);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filterMapNoMip[filter]);
-	}
-	uint32 addr = tex->getAddressU();
-	if(addr != ras->addressU){
-		ras->addressU = addr;
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, addressMap[addr]);
-	}
-	addr = tex->getAddressV();
-	if(addr != ras->addressV){
-		ras->addressV = addr;
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, addressMap[addr]);
-	}
-
 	addressU = tex->getAddressU();
 	addressV = tex->getAddressV();
 	filterMode = tex->getFilter();
+	if(ras->texid != 0)
+		applyTextureState(ras);
 }
 
 // ---------------------------------------------------------------------------
@@ -407,20 +429,26 @@ setRenderState(int32 state, void *pvalue)
 		if(currentTextureRaster){
 			MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
 			glBindTexture(GL_TEXTURE_2D, ras->texid ? ras->texid : whiteTex);
+			if(ras->texid != 0)
+				applyTextureState(ras);
 		}
 		break;
 	case TEXTUREADDRESS:
 		addressU = value;
 		addressV = value;
+		applyCurrentTextureState();
 		break;
 	case TEXTUREADDRESSU:
 		addressU = value;
+		applyCurrentTextureState();
 		break;
 	case TEXTUREADDRESSV:
 		addressV = value;
+		applyCurrentTextureState();
 		break;
 	case TEXTUREFILTER:
 		filterMode = value;
+		applyCurrentTextureState();
 		break;
 	case VERTEXALPHA:
 		vertexAlpha = value;
@@ -1385,6 +1413,9 @@ initMiniGL(void)
 	alphaTestFunc = ALPHAALWAYS;
 	alphaTestRef = 0;
 	currentTextureRaster = nil;
+	addressU = Texture::WRAP;
+	addressV = Texture::WRAP;
+	filterMode = Texture::LINEAR;
 	// Re-sync every GL-state mirror to the block pushed above so the first
 	// setRenderState() after a (re)init does not skip a needed change.
 	appliedBlend = 0;			// glDisable(GL_BLEND)
