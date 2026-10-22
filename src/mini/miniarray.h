@@ -115,6 +115,31 @@ miniStripChunkLen(int numIndex, int first)
 	return cnt;
 }
 
+// Immediate-mode (glBegin/glEnd) submission chunk. The immediate vertex buffer
+// is fixed at 256 entries, so triangle lists are chunked to 192 to leave room
+// for clipping. A triangle strip needs the previous chunk's last two vertices
+// re-submitted (a seam), or the triangles spanning each boundary are dropped;
+// the caller advances via miniImmediateChunkNext. Returns 0 for a strip tail
+// that cannot form a triangle, so the caller stops.
+#define MINI_IMMEDIATE_CHUNK 192
+
+inline int
+miniImmediateChunkLen(int numIndex, int first, int isStrip)
+{
+	int cnt = numIndex - first;
+	if(cnt > MINI_IMMEDIATE_CHUNK)
+		cnt = MINI_IMMEDIATE_CHUNK;
+	if(isStrip && cnt < 3)
+		return 0;
+	return cnt;
+}
+
+inline int
+miniImmediateChunkNext(int first, int cnt, int isStrip)
+{
+	return first + (isStrip ? cnt - 2 : cnt);
+}
+
 // --- Depth-state mapping (mini.cpp setRenderState) -------------------------
 // OpenGL (and therefore minigl.library) only updates the depth buffer while the
 // depth test is enabled, so RW's "ZWRITE on, ZTEST off" state -- used by

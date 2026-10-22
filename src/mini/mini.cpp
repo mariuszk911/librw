@@ -126,6 +126,23 @@ static uint32 appliedAlphaFunc = 0xFFFFFFFF;	// GL_* func last sent
 static uint32 appliedAlphaRef = 0xFFFFFFFF;
 static int appliedTex2D = -1;			// GL_TEXTURE_2D enable (0/1)
 
+// A raster is safe to sample only when it has a GL name and glTexImage2D has
+// defined its storage (rasterUnlock for a TEXTURE, the nil allocation at create
+// time for NORMAL/CAMERATEXTURE). Everything else samples whiteTex. Keep this
+// in one place: setTexture, TEXTURERASTER, TEXTUREADDRESS/FILTER re-apply and
+// restoreTextureBinding must all agree on what is actually bound.
+static inline bool32
+textureRasterUsable(const MiniRaster *ras)
+{
+	return ras->texid != 0 && ras->hasStorage;
+}
+
+static inline uint32
+textureNameToBind(const MiniRaster *ras)
+{
+	return textureRasterUsable(ras) ? ras->texid : whiteTex;
+}
+
 // 3D camera matrices, captured in beginUpdate(). MiniGL's fixed-function matrix
 // stacks are global state; the 2D helpers (im2DSetXform) overwrite both the
 // projection and the modelview with an ortho/identity pair. Any 2D draw between
@@ -344,6 +361,27 @@ applyTextureEnable(void)
 	}
 }
 
+// Effective blending for 2D/direct draws, mirroring GL3's setRasterStage and
+// setVertexAlpha (gl3device.cpp): blending is on when the caller asked for
+// vertex alpha OR the bound texture has an alpha channel, and it is
+// re-evaluated when either side changes. MINI needs the texture side here
+// because CSprite2d binds the raster *after* CHud::Draw has cleared
+// VERTEXALPHAENABLE: HUD weapon icons and other alpha sprites would otherwise
+// render opaque. The 3D renderCBs still decide per material via meshNeedsBlend()
+// (which already includes texture alpha) immediately after setTexture().
+static void
+applyTextureAlphaBlend(void)
+{
+	bool32 texAlpha = 0;
+	if(currentTextureRaster != nil){
+		MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
+		// A storage-less raster samples the white texture (setTexture), which
+		// is opaque, so it must not contribute texture alpha.
+		texAlpha = textureRasterUsable(ras) && ras->hasAlpha;
+	}
+	setBlendEnabled(vertexAlpha || texAlpha);
+}
+
 // ---------------------------------------------------------------------------
 // Texture binding
 // ---------------------------------------------------------------------------
@@ -383,7 +421,7 @@ applyCurrentTextureState(void)
 	if(currentTextureRaster == nil)
 		return;
 	MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
-	if(ras->texid != 0)
+	if(textureRasterUsable(ras))
 		applyTextureState(ras);
 }
 
@@ -399,17 +437,80 @@ setTexture(int32 stage, Texture *tex)
 	}
 	Raster *raster = tex->raster;
 	MiniRaster *ras = GETMINIRASTEREXT(raster);
+	// A Raster::TEXTURE gets its texid at creation but its storage only in
+	// rasterUnlock() (via rasterFromImage); a CAMERATEXTURE gets storage from
+	// the nil allocation in rasterCreateTexture. Sampling a TEXTURE with a GL
+	// name but no storage is the unlock-before-use violation. Dummy/missing
+	// textures have no dimensions (or are explicitly DONTALLOCATE), are
+	// deliberately storage-less and render white below.
+	bool32 usable = textureRasterUsable(ras);
+#ifdef DEBUG
+	// Debug-only: the release path deliberately falls back to whiteTex, so an
+	// engine loading-order slip must not abort a shipping build (the Amiga
+	// build does not define NDEBUG, so a bare assert would be live there).
+	assert(usable || ras->texid == 0 || raster->width == 0 || raster->height == 0 ||
+	       (raster->flags & Raster::DONTALLOCATE));
+#endif
 	currentTextureRaster = raster;
 	applyTextureEnable();
-	glBindTexture(GL_TEXTURE_2D, ras->texid);
+	// No GL name/storage (dummy/missing/not yet uploaded): sample the white
+	// texture rather than an incomplete one, mirroring
+	// setRenderState(TEXTURERASTER). Per-raster stage state is meaningless for
+	// it, so do not apply it.
+	glBindTexture(GL_TEXTURE_2D, textureNameToBind(ras));
 	if(miniStatsEnabled)
 		miniRenderStats.cur.texBinds++;
 
 	addressU = tex->getAddressU();
 	addressV = tex->getAddressV();
 	filterMode = tex->getFilter();
-	if(ras->texid != 0)
+	if(usable)
 		applyTextureState(ras);
+	// Deliberately no applyTextureAlphaBlend() here: setTexture is only used by
+	// the 3D material loops, which set GL_BLEND from meshNeedsBlend() right
+	// after this call. Toggling it here would defeat their per-renderCB
+	// lastBlend dedup (a same-blend next mesh would keep the toggled value).
+	// The 2D path binds through setRenderState(TEXTURERASTER), which does
+	// re-evaluate the effective blend.
+}
+
+// A backend texture upload/copy binds its own texture (and may unbind to 0),
+// leaving MiniGL's actual stage-0 binding out of sync with the RW state mirror.
+// Re-issue the mirrored binding instead of clearing it: im2DSubmit and
+// getRenderState(TEXTURERASTER) depend on currentTextureRaster as RW state.
+void
+restoreTextureBinding(void)
+{
+	if(currentTextureRaster == nil){
+		glBindTexture(GL_TEXTURE_2D, 0);
+		applyTextureEnable();
+		applyTextureAlphaBlend();
+		return;
+	}
+	MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
+	applyTextureEnable();
+	glBindTexture(GL_TEXTURE_2D, textureNameToBind(ras));
+	if(textureRasterUsable(ras))
+		applyTextureState(ras);
+	// An upload can turn a storage-less (white-fallback) raster into a real
+	// alpha texture; re-evaluate the effective blend so a draw that keeps using
+	// this mirror without re-binding does not keep the fallback's blend state.
+	// Safe here: restore is only called outside the 3D per-mesh blend loops.
+	applyTextureAlphaBlend();
+}
+
+// The raster is going away (destroyNativeRaster). If the RW state mirror still
+// points at it, a later restoreTextureBinding would dereference freed memory.
+// Drop the mirror and match the state a no-texture draw expects; the next
+// setTexture/setRenderState re-establishes whatever is actually used.
+void
+evictTextureBinding(Raster *raster)
+{
+	if(currentTextureRaster != raster)
+		return;
+	currentTextureRaster = nil;
+	applyTextureEnable();
+	applyTextureAlphaBlend();
 }
 
 // ---------------------------------------------------------------------------
@@ -425,13 +526,10 @@ setRenderState(int32 state, void *pvalue)
 	switch(state){
 	case TEXTURERASTER:
 		currentTextureRaster = (Raster*)pvalue;
-		applyTextureEnable();
-		if(currentTextureRaster){
-			MiniRaster *ras = GETMINIRASTEREXT(currentTextureRaster);
-			glBindTexture(GL_TEXTURE_2D, ras->texid ? ras->texid : whiteTex);
-			if(ras->texid != 0)
-				applyTextureState(ras);
-		}
+		// Same bind/validity/blend logic as the post-upload refresh; keep one
+		// authority so a storage-less raster always samples the white texture
+		// and the stage state is only applied to a usable one.
+		restoreTextureBinding();
 		break;
 	case TEXTUREADDRESS:
 		addressU = value;
@@ -455,8 +553,10 @@ setRenderState(int32 state, void *pvalue)
 		// rwRENDERSTATEVERTEXALPHAENABLE controls alpha blending; without
 		// this every alpha-blended texture (font glyphs, logos, effects)
 		// renders opaque. Routed through the cached setter because the
-		// renderCBs also toggle GL_BLEND per material.
-		setBlendEnabled(vertexAlpha ? 1 : 0);
+		// renderCBs also toggle GL_BLEND per material. Combined with the
+		// bound texture's alpha so binding the raster later cannot lose the
+		// GL3 behaviour (see applyTextureAlphaBlend).
+		applyTextureAlphaBlend();
 		break;
 	case SRCBLEND:
 		srcBlend = value;
@@ -682,7 +782,11 @@ beginUpdate(Camera *cam)
 	presentHeight = cam->frameBuffer->parent->height;
 	setViewport(cam->frameBuffer);
 
-	// fog range per camera
+	// Fog range per camera. Pin linear mode explicitly: rw's fog is a
+	// start/end linear range (GL3 uses GL_LINEAR), and MiniGL's default mode is
+	// not part of its documented state, so leaving it implicit made falloff
+	// depend on whatever the library last had.
+	glFogi(GL_FOG_MODE, GL_LINEAR);
 	glFogf(GL_FOG_START, cam->fogPlane);
 	glFogf(GL_FOG_END, cam->farPlane);
 }
@@ -795,9 +899,14 @@ rasterRenderFast(Raster *raster, int32 x, int32 y)
 			glGetError();
 			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, (dst->height - src->height) - y,
 				0, 0, src->width, src->height);
+			GLenum err = glGetError();
+			// The copy left the destination texture bound; re-issue the
+			// mirrored stage-0 binding so the next draw does not sample it by
+			// accident (currentTextureRaster is unchanged by this operation).
+			restoreTextureBinding();
 			{
 				static int logged;
-				if(glGetError() != GL_NO_ERROR){
+				if(err != GL_NO_ERROR){
 					if(!logged){ logged = 1; miniLog("mini: mblur capture failed (glGetError)"); }
 					return 0;
 				}
@@ -1352,11 +1461,26 @@ initMiniGL(void)
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &miniCaps.maxTextureSize);
 	miniLog("mini: maxTextureSize=%d", (int)miniCaps.maxTextureSize);
 	miniCaps.clientArrays = 1;
-	miniCaps.multitexture = 0;	// TODO(M2): probe GL_MAX_TEXTURE_UNITS_ARB
-	miniCaps.maxTextureUnits = 1;
+	{
+		GLint units = 1;
+		glGetIntegerv(GL_MAX_TEXTURE_UNITS_ARB, &units);
+		if(units < 1)
+			units = 1;
+		miniCaps.maxTextureUnits = (int32)units;
+		miniCaps.multitexture = units > 1;
+	}
 	miniCaps.alphaTest = 1;
 	miniCaps.texgen = 1;
-	miniCaps.readback = 1;
+	// minigl.library 29.x has glReadPixels but no glGetTexImage, so raster
+	// readback (rasterLock(LOCKREAD) on a texture) cannot restore contents.
+	// Do not advertise it: feature gating must not enable a readback path.
+	miniCaps.readback = 0;
+	miniLog("mini: maxTextureUnits=%d multitexture=%d", (int)miniCaps.maxTextureUnits,
+	        (int)miniCaps.multitexture);
+	// If the library does not recognise GL_MAX_TEXTURE_UNITS_ARB it latches
+	// GL_INVALID_ENUM until cleared; drop it here so the one-shot array-path
+	// bring-up probe does not report it as a draw error.
+	glGetError();
 
 	// white texture
 	miniLog("mini: white texture ...");

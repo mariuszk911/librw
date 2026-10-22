@@ -89,8 +89,11 @@ rasterCreateTexture(Raster *raster)
 	if(raster->type != Raster::TEXTURE){
 		glTexImage2D(GL_TEXTURE_2D, 0, ras->format, raster->width, raster->height,
 		             0, ras->format, ras->type, nil);
+		ras->hasStorage = 1;
 	}
-	glBindTexture(GL_TEXTURE_2D, 0);
+	// Do not leave MiniGL bound to the texture just created while the RW mirror
+	// still points at whatever was current before it.
+	restoreTextureBinding();
 
 	ras->filterMode = 0;
 	ras->addressU = 0;
@@ -111,6 +114,7 @@ rasterCreateCamera(Raster *raster)
 	ras->numLevels = 1;
 	ras->autogenMipmap = 0;
 	ras->texid = 0;
+	ras->hasStorage = 0;
 	return raster;
 }
 
@@ -120,6 +124,7 @@ rasterCreate(Raster *raster)
 	MiniRaster *ras = GETMINIRASTEREXT(raster);
 	ras->texid = 0;
 	ras->hasAlpha = 0;
+	ras->hasStorage = 0;
 	ras->numLevels = 1;
 	ras->autogenMipmap = 0;
 
@@ -198,6 +203,7 @@ rasterUnlock(Raster *raster, int32 level)
 		glTexImage2D(GL_TEXTURE_2D, level, ras->format,
 		             raster->width, raster->height,
 		             0, ras->format, ras->type, raster->pixels);
+		ras->hasStorage = 1;
 		// Re-apply the default texture parameters *after* the data upload.
 		// rasterCreateTexture no longer allocates storage, so this upload is the
 		// first storage-defining glTexImage2D and MiniGL resets the parameter
@@ -214,7 +220,13 @@ rasterUnlock(Raster *raster, int32 level)
 		ras->filterMode = 0;
 		ras->addressU = 0;
 		ras->addressV = 0;
-		glBindTexture(GL_TEXTURE_2D, 0);
+		// The upload bound this texture (and MiniGL resets its parameter state
+		// on the storage-defining glTexImage2D). Restore whatever the RW render
+		// state says is bound instead of unbinding to 0, which left
+		// currentTextureRaster/appliedTex2D claiming a texture MiniGL no longer
+		// had bound. A draw after a streaming upload could then sample stale or
+		// unbound state.
+		restoreTextureBinding();
 	}
 
 	rwFree(raster->pixels);
@@ -427,6 +439,7 @@ createNativeRaster(void *object, int32 offset, int32)
 	ras->bpp = 0;
 	ras->texid = 0;
 	ras->hasAlpha = 0;
+	ras->hasStorage = 0;
 	ras->autogenMipmap = 0;
 	ras->numLevels = 1;
 	ras->filterMode = 0;
@@ -440,10 +453,15 @@ destroyNativeRaster(void *object, int32 offset, int32)
 {
 	Raster *raster = (Raster*)object;
 	MiniRaster *ras = PLUGINOFFSET(MiniRaster, object, offset);
+	// Drop the render-state mirror before the raster (and its GL name) goes
+	// away; otherwise a later upload/copy refresh would dereference it. Mirrors
+	// gl3raster.cpp's evictRaster call in destroyNativeRaster.
+	evictTextureBinding(raster);
 	if(ras->texid){
 		glDeleteTextures(1, &ras->texid);
 		ras->texid = 0;
 	}
+	ras->hasStorage = 0;
 	return object;
 }
 
@@ -452,6 +470,7 @@ copyNativeRaster(void *dst, void *, int32 offset, int32)
 {
 	MiniRaster *d = PLUGINOFFSET(MiniRaster, dst, offset);
 	d->texid = 0;
+	d->hasStorage = 0;
 	return dst;
 }
 

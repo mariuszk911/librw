@@ -174,8 +174,14 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 	// for. Lets a single-atomic geometry skip the per-frame re-store; geometry
 	// shared by several atomics re-stores per atomic. Reset when the slot
 	// changes. 0/ nil = none yet (lightStateHash() never returns 0).
+	// litMaterial is the material-state stamp the slot was tinted with (see
+	// litMaterialStamp in minipipe.cpp): material colour/alpha is written into
+	// the shared colour attribute too, and the engine mutates shared materials
+	// every frame (vehicle respray, alpha fading), so it must invalidate the
+	// store independently of the light and atomic identities.
 	uint32      litStamp;
 	void       *litAtomic;
+	uint32      litMaterial;
 	// Per-geometry lighting-input serial, bumped when normals or prelit colours
 	// are re-uploaded. It is mixed into the per-atomic lit-colour key so every
 	// atomic sharing this geometry recomputes, without invalidating unrelated
@@ -253,6 +259,11 @@ struct MiniRaster
 	int32 bpp;
 	uint32 texid;
 	bool32 hasAlpha;
+	// glTexImage2D with real data has been issued (rasterUnlock), or the nil
+	// allocation in rasterCreateTexture defined the storage for a non-TEXTURE
+	// raster. A Raster::TEXTURE has a texid from creation but no storage until
+	// rasterUnlock; setTexture must not sample it before then.
+	bool32 hasStorage;
 	bool32 autogenMipmap;
 	int8   numLevels;
 	uint8  filterMode;
@@ -266,6 +277,14 @@ void registerNativeRaster(void);
 #define GETMINIRASTEREXT(raster) PLUGINOFFSET(MiniRaster, raster, rw::mini::nativeRasterOffset)
 
 void setTexture(int32 stage, Texture *tex);
+// Re-issue the mirrored stage-0 texture binding after a backend operation
+// (rasterUnlock's upload, rasterRenderFast's copy) clobbered MiniGL's actual
+// binding. currentTextureRaster cannot simply be cleared: im2DSubmit and
+// getRenderState(TEXTURERASTER) use it as the RW render state.
+void restoreTextureBinding(void);
+// Drop the mirrored stage-0 texture if it is the raster being destroyed, so a
+// stale pointer cannot be dereferenced by the next upload/bind refresh.
+void evictTextureBinding(Raster *raster);
 
 // device callbacks shared with mini.cpp
 void setRenderState(int32 state, void *value);

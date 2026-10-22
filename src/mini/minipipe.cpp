@@ -142,10 +142,22 @@ meshRangeIndexCount(Mesh *mesh, bool convert)
 // index count; when the draw-sort pass converts triangle strips to triangle
 // lists so ranges can be concatenated, each strip of L vertices becomes
 // 3*(L-2) list indices. With drawsort off, no headroom is needed.
+//
+// Only expand when the list form is actually consumed: the draw-sort merge
+// (GL_TRIANGLES only, and only when there is more than one range to consider)
+// or the locked-window submission (GL_TRIANGLES only, and only with client
+// arrays). Otherwise the expansion triples the index count for nothing.
 static bool
 meshRangesConvert(MeshHeader *meshh)
 {
-	return meshh->flags == MeshHeader::TRISTRIP && rwminiGetOptions()->drawSort;
+	if(meshh->flags != MeshHeader::TRISTRIP)
+		return 0;
+	if(rwminiGetOptions()->drawSort && meshh->numMeshes >= 2)
+		return 1;
+	if(rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays &&
+	   rwminiGetOptions()->vertexArrays)
+		return 1;
+	return 0;
 }
 
 static uint32
@@ -169,9 +181,11 @@ rangeIndexCapacity(Geometry *geo, bool convert)
 // merge below collapses entries in place. `header->numMeshes` is reset to the
 // original count.
 //
-// On PiStorm3D with RwMiniOptions::drawSort, triangle-strip meshes are expanded
-// to triangle lists (winding preserved) so the merge pass can concatenate ranges
-// into one glDrawElements; a strip of L vertices becomes 3*(L-2) list indices.
+// On PiStorm3D with RwMiniOptions::drawSort (and more than one range) or with
+// RwMiniOptions::lockWin + client arrays, triangle-strip meshes are expanded
+// to triangle lists (winding preserved) so the merge pass can concatenate
+// ranges into one glDrawElements, or the locked-window path can submit them; a
+// strip of L vertices becomes 3*(L-2) list indices.
 static void
 buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool resetAlpha)
 {
@@ -254,6 +268,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	header->attribDesc = nil;
 	header->litStamp = 0;	// no lit colours computed yet
 	header->litAtomic = nil;
+	header->litMaterial = 0;
 	header->litSerial = 1;
 	return header;
 }
@@ -336,6 +351,36 @@ materialPackedRGBA(uint32 flags, const RGBA &color)
 	const RGBA *c = (flags & Geometry::MODULATE) ? &color : &white;
 	return ((uint32)c->red<<24) | ((uint32)c->green<<16) |
 	       ((uint32)c->blue<<8) | (uint32)c->alpha;
+}
+
+// Stamp of the material state that storeLitColors folds into the shared colour
+// attribute. The store decision is per geometry/atomic, so every mesh's
+// material is folded into one stamp; a change to any of them (vehicle respray
+// writes the shared material colour every frame, CVisibilityPlugins and
+// CVehicle::SetComponentAtomicAlpha write alpha) must invalidate the store.
+//
+// materialPackedRGBA already substitutes white for non-MODULATE geometry, so
+// flags that cannot affect the stored colour do not change the stamp. PRELIT
+// geometry keeps the baked vertex alpha and ignores material alpha (see
+// storeLitVertex), so alpha is masked out there: an alpha-only change would
+// otherwise force a store that cannot alter the result.
+static uint32
+litMaterialStamp(InstanceDataHeader *header, uint32 flags, bool prelit)
+{
+	// materialPackedRGBA substitutes white for non-MODULATE geometry, so its
+	// stored colour cannot depend on the materials at all: the stamp is a
+	// constant. Skip the per-mesh pass on the dominant static-world path.
+	if(!(flags & Geometry::MODULATE))
+		return 1;
+	uint32 h = 2166136261u;
+	InstanceData *inst = header->inst;
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
+		uint32 mc = materialPackedRGBA(flags, inst->material->color);
+		if(prelit)
+			mc = (mc & 0xFFFFFF00u) | 0xFFu;
+		h = (h ^ mc) * 16777619u;
+	}
+	return h ? h : 1u;
 }
 
 static void
@@ -572,7 +617,7 @@ storeLitColors(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *lit,
 
 // ---------------------------------------------------------------------------
 // Draw-sort: coalesce a geometry's material ranges so one glDrawElements covers
-// all ranges that share the same render key (texture + material colour + blend).
+// all ranges that share the same render key (texture + material + blend).
 // The per-call cost of glDrawElements is flat (~60 us on PiStorm3D), so this is
 // the lever that reduces `draw`. Assets are untouched: this only reorders the
 // in-memory instance index buffer once per geometry at load.
@@ -584,12 +629,20 @@ storeLitColors(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *lit,
 // layering) and only coalesce when already adjacent. Indices are absolute into
 // the shared vertex buffer, so concatenating index ranges is valid; maxIndexBound
 // is unchanged.
+//
+// The key includes the Material pointer, not just its current packed colour:
+// drawSortAppendGroup keeps the first range's InstanceData (and hence material)
+// for the whole group, and the engine mutates shared materials at runtime
+// (respray, fades). Two material objects that happen to look identical now can
+// diverge later, so they must never share a merged group; that was the
+// wrong-material bug. Same-material ranges still merge.
 // ---------------------------------------------------------------------------
 
 static unsigned long drawSortGeos, drawSortBefore, drawSortAfter;
 
 struct DrawSortKey {
 	Texture *tex;
+	Material *mtl;	// material identity (never merge across objects)
 	uint32 mat;	// material packed colour (white unless MODULATE)
 	int blend;
 };
@@ -597,13 +650,14 @@ struct DrawSortKey {
 static int
 drawSortKeyEqual(const DrawSortKey &a, const DrawSortKey &b)
 {
-	return a.tex == b.tex && a.mat == b.mat && a.blend == b.blend;
+	return a.tex == b.tex && a.mtl == b.mtl && a.mat == b.mat && a.blend == b.blend;
 }
 
 static int
 drawSortKeyGreater(const DrawSortKey &a, const DrawSortKey &b)
 {
 	if(a.tex != b.tex) return (uintptr)a.tex > (uintptr)b.tex;
+	if(a.mtl != b.mtl) return (uintptr)a.mtl > (uintptr)b.mtl;
 	if(a.mat != b.mat) return a.mat > b.mat;
 	return a.blend > b.blend;
 }
@@ -692,6 +746,7 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 	for(uint32 i = 0; i < n; i++){
 		Material *m = inst[i].material;
 		key[i].tex = m->texture;
+		key[i].mtl = m;
 		// Include material colour unconditionally: storeLitColors applies it to
 		// both prelit and non-prelit geometry, so a group must not span ranges
 		// with different colours. It is white unless the geometry is MODULATE.
@@ -725,6 +780,12 @@ mergeRanges(Geometry *geo, InstanceDataHeader *header)
 		g = h;
 	}
 	// Translucent: original order preserved, merge only adjacent equal keys.
+	// The opaque/translucent partition itself is fixed at instancing time, so a
+	// material that turns translucent later (runtime fades) still blends
+	// correctly (the renderCB re-evaluates meshNeedsBlend per draw) but keeps
+	// its opaque-batch position. With Material* in the key such a group can only
+	// hold that one material, so the exposure is a whole atomic, not mixed
+	// material ranges.
 	for(g = 0; g < ntrn; ){
 		uint32 h = g + 1;
 		while(h < ntrn && drawSortKeyEqual(key[trn[g]], key[trn[h]]))
@@ -982,8 +1043,10 @@ arrayGeometryFits(InstanceDataHeader *header)
 // INDEX (no dedup); the locked path copies each locked vertex once and reuses it
 // across the window. nulldraw_test measured ~14 ns/index locked vs ~75 ns/index
 // unlocked. Each window compacts its triangles into scratch and locks exactly the
-// vertex span they use; triangles spanning more than the cap (rare) fall back to
-// an unlocked single draw. Scratch is grow-only (no per-draw alloc/free).
+// vertex span they use; the library's fixed trichain means the window is then
+// submitted as one or more <=4092-index draws under that single lock. A triangle
+// spanning more than the cap (including the window's first triangle) falls back
+// to an unlocked single draw. Scratch is grow-only (no per-draw alloc/free).
 static uint16 *lockWinBuf;
 static uint32 lockWinCap;
 
@@ -997,6 +1060,10 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 
 	if(numIndex < 3)
 		return;
+	// Scratch holds one window's compacted triangles. A window is bounded by
+	// vertex span, not by index count, so this can be larger than the 4092-index
+	// per-glDrawElements limit; the draw below splits it into capped calls while
+	// keeping the vertex span locked once.
 	if(lockWinCap < (uint32)numIndex){
 		uint16 *p = (uint16*)rwMalloc((uint32)numIndex*2, MEMDUR_GLOBAL);
 		if(p == nil){
@@ -1015,6 +1082,26 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 		int32 wmin = idx[i], wmax = idx[i];
 		int32 outn = 0;
 		int32 t = i;
+		// Check the first triangle before accumulating the window. The old
+		// outn>0 guard only applied to later triangles, so a first triangle
+		// spanning more than WINDOW vertices silently produced an over-cap
+		// lock (which the library declines) instead of the documented unlocked
+		// fallback. Submit such a lone triangle unlocked and advance, so every
+		// window starts with a triangle that fits.
+		{
+			int32 a = idx[i], b = idx[i+1], c = idx[i+2];
+			int32 amin = a < b ? (a < c ? a : c) : (b < c ? b : c);
+			int32 amax = a > b ? (a > c ? a : c) : (b > c ? b : c);
+			if(amax - amin + 1 > WINDOW){
+				glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, idx + i);
+				if(prof){
+					miniRenderStats.cur.chunks++;
+					miniRenderStats.cur.verts += 3;
+				}
+				i += 3;
+				continue;
+			}
+		}
 		while(t + 2 < numIndex){
 			int32 a = idx[t], b = idx[t+1], c = idx[t+2];
 			int32 nmin = wmin, nmax = wmax;
@@ -1024,7 +1111,7 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 			if(b > nmax) nmax = b;
 			if(c < nmin) nmin = c;
 			if(c > nmax) nmax = c;
-			if(outn > 0 && nmax - nmin + 1 > WINDOW)
+			if(nmax - nmin + 1 > WINDOW)
 				break;	// window would exceed the lock cap
 			wmin = nmin;
 			wmax = nmax;
@@ -1034,7 +1121,8 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 			t += 3;
 		}
 		if(outn == 0){
-			// Single triangle spans more than WINDOW vertices: cannot lock.
+			// Unreachable after the check above (the first triangle fits), but
+			// keep the unlocked fallback in case the window rule changes.
 			glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, idx + i);
 			if(prof){
 				miniRenderStats.cur.chunks++;
@@ -1044,19 +1132,34 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 			continue;
 		}
 		glLockArrays((GLint)wmin, (GLsizei)(wmax - wmin + 1));
-		glDrawElements(GL_TRIANGLES, (GLsizei)outn, GL_UNSIGNED_SHORT, buf);
-		glUnlockArrays();
-		if(prof){
-			miniRenderStats.cur.chunks++;
-			miniRenderStats.cur.verts += (unsigned int)outn;
+		// MiniGL's locked gather copies the call's indices into a fixed
+		// trichain[MGL_MAXVERTS*4] (4096), so split the window into <=4092-index
+		// draws. The vertex span is transformed/projected once under this lock;
+		// unlocking and re-locking per chunk would repeat that work.
+		for(int32 k = 0; k < outn; k += MINI_ARRAY_TRI_CHUNK){
+			int32 cnt = outn - k;
+			if(cnt > MINI_ARRAY_TRI_CHUNK) cnt = MINI_ARRAY_TRI_CHUNK;
+			glDrawElements(GL_TRIANGLES, (GLsizei)cnt, GL_UNSIGNED_SHORT, buf + k);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
 		}
+		glUnlockArrays();
 		i = t;
 	}
 	if(i < numIndex){
-		glDrawElements(GL_TRIANGLES, (GLsizei)(numIndex - i), GL_UNSIGNED_SHORT, idx + i);
-		if(prof){
-			miniRenderStats.cur.chunks++;
-			miniRenderStats.cur.verts += (unsigned int)(numIndex - i);
+		// Triangle-list ranges are multiples of 3 in practice; clamp anyway so
+		// a malformed tail can never hand the library a partial triangle (its
+		// draw loop reads idx[i+1]/idx[i+2]).
+		int32 cnt = numIndex - i;
+		cnt -= cnt % 3;
+		if(cnt > 0){
+			glDrawElements(GL_TRIANGLES, (GLsizei)cnt, GL_UNSIGNED_SHORT, idx + i);
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
 		}
 	}
 }
@@ -1123,7 +1226,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// per-atomic (atomic->litStamp/litColors) because the lit colours depend on
 	// the atomic's LTM; a per-geometry stamp would thrash for geometry instanced
 	// by several differently-oriented atomics. The shared colour slot is
-	// re-stored only when it does not already hold this atomic's colours.
+	// re-stored only when it does not already hold this atomic's colours for
+	// this light state and material state.
 	bool isLit = geoNeedsLitColor(flags);
 	bool needsColor = isPrelit || isLit;
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header);
@@ -1167,10 +1271,18 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		isLit = false;
 	}
 	if(isLit){
-		if(header->litStamp != litH || header->litAtomic != (void*)atomic){
+		// Material colour/alpha is baked into the same shared colour slot (see
+		// storeLitColors), and the engine mutates shared materials at runtime
+		// (SetVehicleColour every frame, alpha fading), so the material stamp
+		// is part of the store decision. Reusing the cached lit colours is only
+		// valid while light state, atomic and material state are all unchanged.
+		uint32 matH = litMaterialStamp(header, flags, isPrelit);
+		if(header->litStamp != litH || header->litAtomic != (void*)atomic ||
+		   header->litMaterial != matH){
 			storeColors = true;
 			header->litStamp = litH;
 			header->litAtomic = (void*)atomic;
+			header->litMaterial = matH;
 		}
 	}
 
@@ -1287,9 +1399,11 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		if(isLit && storeColors)
 			storeLitColors(vb, colOff, stride, atomic->litColors, inst, idx, materialPackedRGBA(flags, m->color), isPrelit);
 		int32 numIndex = (int32)inst->numIndex;
-		for(int32 first = 0; first < numIndex; first += 192){
-			int32 cnt = numIndex - first;
-			if(cnt > 192) cnt = 192;
+		bool isStrip = header->primType == GL_TRIANGLE_STRIP;
+		for(int32 first = 0; first < numIndex; ){
+			int32 cnt = miniImmediateChunkLen(numIndex, first, isStrip);
+			if(cnt == 0)
+				break;
 			glBegin(header->primType);
 			for(int32 k = 0; k < cnt; k++){
 				uint16 vi = idx[first + k];
@@ -1309,6 +1423,9 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 				miniRenderStats.cur.chunks++;
 				miniRenderStats.cur.verts += (unsigned int)cnt;
 			}
+			if(first + cnt >= numIndex)
+				break;
+			first = miniImmediateChunkNext(first, cnt, isStrip);
 		}
 		if(prof)
 			miniRenderStats.cur.drawCalls++;
@@ -1549,9 +1666,11 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 		const uint16 *idx = (uint16*)header->indexBuffer + inst->offset/2;
 		int32 numIndex = (int32)inst->numIndex;
-		for(int32 first = 0; first < numIndex; first += 192){
-			int32 cnt = numIndex - first;
-			if(cnt > 192) cnt = 192;
+		bool isStrip = header->primType == GL_TRIANGLE_STRIP;
+		for(int32 first = 0; first < numIndex; ){
+			int32 cnt = miniImmediateChunkLen(numIndex, first, isStrip);
+			if(cnt == 0)
+				break;
 			glBegin(header->primType);
 			for(int32 k = 0; k < cnt; k++){
 				uint16 vi = idx[first + k];
@@ -1579,6 +1698,9 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				miniRenderStats.cur.chunks++;
 				miniRenderStats.cur.verts += (unsigned int)cnt;
 			}
+			if(first + cnt >= numIndex)
+				break;
+			first = miniImmediateChunkNext(first, cnt, isStrip);
 		}
 		if(prof)
 			miniRenderStats.cur.drawCalls++;
@@ -1747,8 +1869,13 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	// Prefer the client-array/indexed submission (the path the base pass uses)
 	// over per-vertex immediate mode. The env UVs and the modulated colour need
 	// their own arrays, filled per mesh into a persistent per-vertex scratch.
+	// RwMiniOptions::lockWin reuses the world path's locked-window submission so
+	// the env pass gets the library's gather-once path too; it is GL_TRIANGLES
+	// only (strips keep drawIndexedChunks) and, like the base pass, is gated on
+	// the lockArrays master switch.
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header) &&
 	                 matfxEnsureScratch(header->totalNumVertex);
+	int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays;
 	if(useArrays){
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
@@ -1819,13 +1946,18 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 					d[3] = 255;
 				}
 			}
-			drawIndexedChunks(header->primType, idx, numIndex);
+			if(lockWin && header->primType == GL_TRIANGLES)
+				drawLockedWindows(idx, numIndex);
+			else
+				drawIndexedChunks(header->primType, idx, numIndex);
 		}else{
 			if(!hasCol)
 				glColor4f(fr, fg, fb, 1.0f);
-			for(int32 first = 0; first < numIndex; first += 192){
-				int32 cnt = numIndex - first;
-				if(cnt > 192) cnt = 192;
+			bool isStrip = header->primType == GL_TRIANGLE_STRIP;
+			for(int32 first = 0; first < numIndex; ){
+				int32 cnt = miniImmediateChunkLen(numIndex, first, isStrip);
+				if(cnt == 0)
+					break;
 				glBegin(header->primType);
 				for(int32 j = 0; j < cnt; j++){
 					uint16 vi = idx[first + j];
@@ -1847,6 +1979,9 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 					miniRenderStats.cur.chunks++;
 					miniRenderStats.cur.verts += (unsigned int)cnt;
 				}
+				if(first + cnt >= numIndex)
+					break;
+				first = miniImmediateChunkNext(first, cnt, isStrip);
 			}
 		}
 		if(prof)
