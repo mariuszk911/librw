@@ -259,6 +259,9 @@ struct MiniRaster
 	int32 bpp;
 	uint32 texid;
 	bool32 hasAlpha;
+	// Alpha channel has intermediate values; blend. Otherwise texture alpha is
+	// a cutout and is handled by alpha test (matching GL3).
+	bool32 hasSmoothAlpha;
 	// glTexImage2D with real data has been issued (rasterUnlock), or the nil
 	// allocation in rasterCreateTexture defined the storage for a non-TEXTURE
 	// raster. A Raster::TEXTURE has a texid from creation but no storage until

@@ -367,8 +367,9 @@ applyTextureEnable(void)
 // re-evaluated when either side changes. MINI needs the texture side here
 // because CSprite2d binds the raster *after* CHud::Draw has cleared
 // VERTEXALPHAENABLE: HUD weapon icons and other alpha sprites would otherwise
-// render opaque. The 3D renderCBs still decide per material via meshNeedsBlend()
-// (which already includes texture alpha) immediately after setTexture().
+// render opaque. The 3D renderCBs decide per material via meshNeedsBlend()
+// (vertex/material alpha) immediately after setTexture(); texture alpha is
+// alpha-tested, matching GL3.
 static void
 applyTextureAlphaBlend(void)
 {

@@ -124,6 +124,7 @@ rasterCreate(Raster *raster)
 	MiniRaster *ras = GETMINIRASTEREXT(raster);
 	ras->texid = 0;
 	ras->hasAlpha = 0;
+	ras->hasSmoothAlpha = 0;
 	ras->hasStorage = 0;
 	ras->numLevels = 1;
 	ras->autogenMipmap = 0;
@@ -295,6 +296,25 @@ imageFindRasterFormat(Image *img, int32 type,
 	return 1;
 }
 
+static bool32
+imageHasSmoothAlpha(Image *img)
+{
+	if(img->pixels == nil)
+		return 0;
+	if(img->depth == 32){
+		for(int y = 0; y < img->height; y++){
+			uint8 *line = img->pixels + y*img->stride;
+			for(int x = 0; x < img->width; x++){
+				uint8 a = line[3];
+				if(a != 0 && a != 255)
+					return 1;
+				line += img->bpp;
+			}
+		}
+	}
+	return 0;
+}
+
 bool32
 rasterFromImage(Raster *raster, Image *image)
 {
@@ -344,7 +364,9 @@ rasterFromImage(Raster *raster, Image *image)
 		return 0;
 	}
 
-	ras->hasAlpha = image->hasAlpha();
+	bool hasAlpha = image->hasAlpha();
+	ras->hasAlpha = hasAlpha;
+	ras->hasSmoothAlpha = hasAlpha && imageHasSmoothAlpha(image);
 
 	bool unlock = false;
 	if(raster->pixels == nil){
@@ -439,6 +461,7 @@ createNativeRaster(void *object, int32 offset, int32)
 	ras->bpp = 0;
 	ras->texid = 0;
 	ras->hasAlpha = 0;
+	ras->hasSmoothAlpha = 0;
 	ras->hasStorage = 0;
 	ras->autogenMipmap = 0;
 	ras->numLevels = 1;
@@ -466,11 +489,14 @@ destroyNativeRaster(void *object, int32 offset, int32)
 }
 
 static void*
-copyNativeRaster(void *dst, void *, int32 offset, int32)
+copyNativeRaster(void *dst, void *src, int32 offset, int32)
 {
 	MiniRaster *d = PLUGINOFFSET(MiniRaster, dst, offset);
+	MiniRaster *s = PLUGINOFFSET(MiniRaster, src, offset);
 	d->texid = 0;
 	d->hasStorage = 0;
+	d->hasAlpha = s->hasAlpha;
+	d->hasSmoothAlpha = s->hasSmoothAlpha;
 	return dst;
 }
 

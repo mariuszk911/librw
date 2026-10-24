@@ -405,10 +405,14 @@ setMaterial(uint32 flags, const RGBA &color, const SurfaceProperties &sp)
 static bool32
 meshNeedsBlend(InstanceData *inst, Material *m)
 {
+	// Blend only for vertex/material alpha or genuinely smooth texture alpha
+	// (rotor blur, glass). Binary texture alpha (plants, trees) is a cutout and
+	// is handled by alpha test, matching GL3; blending it makes the edges mix
+	// with the background and produces the visible fringe.
 	if(inst->vertexAlpha || m->color.alpha != 0xFF)
 		return 1;
 	if(m->texture && m->texture->raster &&
-	   GETMINIRASTEREXT(m->texture->raster)->hasAlpha)
+	   GETMINIRASTEREXT(m->texture->raster)->hasSmoothAlpha)
 		return 1;
 	return 0;
 }
