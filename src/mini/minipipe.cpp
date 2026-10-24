@@ -104,6 +104,51 @@ miniTexUniqDump(void)
 // Instance data lifecycle
 // ---------------------------------------------------------------------------
 
+// Deferred instance-data frees. With direct fetch the library reads the
+// instance buffers in place, and MiniGL pipelines the drawing: re-instancing
+// during world streaming would free memory that a control list not yet
+// executed still reads. Retiring two flips later is enough and costs nothing
+// in the normal path. Two generations are the minimum that covers the frame
+// being drawn and the one submitted before the flip.
+static void **deferList[2];
+static uint32 deferCount[2], deferCap[2];
+static int deferGen;
+
+static void
+miniDeferFree(void *p)
+{
+	if(p == nil)
+		return;
+	if(deferCount[deferGen] == deferCap[deferGen]){
+		uint32 cap = deferCap[deferGen] ? deferCap[deferGen]*2 : 64;
+		void **list = (void**)rwMalloc(cap*sizeof(void*), MEMDUR_GLOBAL);
+		// Out of memory: fall back to freeing now. Leaking instead would be
+		// worse, and this is exactly the pre-direct-fetch behaviour.
+		if(list == nil){
+			rwFree(p);
+			return;
+		}
+		if(deferCount[deferGen] > 0)
+			memcpy(list, deferList[deferGen], deferCount[deferGen]*sizeof(void*));
+		if(deferList[deferGen])
+			rwFree(deferList[deferGen]);
+		deferList[deferGen] = list;
+		deferCap[deferGen] = cap;
+	}
+	deferList[deferGen][deferCount[deferGen]++] = p;
+}
+
+// Called from showRaster() after the flip: everything retired on the previous
+// frame boundary is no longer reachable by the library.
+void
+miniRetireDeferredFrees(void)
+{
+	deferGen ^= 1;
+	for(uint32 i = 0; i < deferCount[deferGen]; i++)
+		rwFree(deferList[deferGen][i]);
+	deferCount[deferGen] = 0;
+}
+
 void
 freeInstanceData(Geometry *geometry)
 {
@@ -112,11 +157,11 @@ freeInstanceData(Geometry *geometry)
 		return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
 	geometry->instData = nil;
-	rwFree(header->indexBuffer);
-	rwFree(header->vertexBuffer);
-	rwFree(header->attribDesc);
-	rwFree(header->inst);
-	rwFree(header);
+	miniDeferFree(header->indexBuffer);
+	miniDeferFree(header->vertexBuffer);
+	miniDeferFree(header->attribDesc);
+	miniDeferFree(header->inst);
+	miniDeferFree(header);
 }
 
 void*

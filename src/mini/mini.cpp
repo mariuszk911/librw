@@ -891,6 +891,9 @@ showRaster(Raster *raster, uint32 flags)
 	// the next frame / any texture upload stays locked.
 	mglSwitchDisplay();
 	miniLock();
+	// Safe now: the flip has completed, so instance data retired two frames
+	// ago cannot still be in a pipelined control list.
+	miniRetireDeferredFrees();
 }
 
 bool32

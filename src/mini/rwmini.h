@@ -235,6 +235,10 @@ extern uint32 miniCpuNonPrelitModAtomics;	// CPU-lit, !PRELIT, MODULATE
 void drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex);
 void *destroyNativeData(void *object, int32, int32);
 
+// Retire the instance-data buffers queued two retired frames ago. Called once
+// per flip: with direct fetch the library may still be reading a buffer while
+// a newer frame streams in, so an uninstance cannot free in place.
+void miniRetireDeferredFrees(void);
 // Toggle MGL_ARRAY_TRANSFORMATIONS, cached so unchanged draws cost no GL call.
 // Every client-array path that is not feeding a direct-fetch buffer must call
 // miniSetDirectArrays(0): the state is global and leaks between draws.
