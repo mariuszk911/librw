@@ -159,6 +159,7 @@ freeInstanceData(Geometry *geometry)
 	geometry->instData = nil;
 	miniDeferFree(header->indexBuffer);
 	miniDeferFree(header->vertexBuffer);
+	miniDeferFree(header->leBuffer);
 	miniDeferFree(header->attribDesc);
 	miniDeferFree(header->inst);
 	miniDeferFree(header);
@@ -169,6 +170,60 @@ destroyNativeData(void *object, int32, int32)
 {
 	freeInstanceData((Geometry*)object);
 	return object;
+}
+
+// ---------------------------------------------------------------------------
+// Direct-fetch linear buffer
+//
+// minigl.library 30.x can read vertices in place if they are laid out as
+// 3 big-endian float words for the position followed by 2 for UV0. Only the
+// unskinned path builds such a buffer: skinning writes positions per atomic
+// and MatFX supplies its own UV scratch, so both stay native.
+// ---------------------------------------------------------------------------
+static int
+miniDirectEnabled(void)
+{
+	return rwminiGetOptions()->directFetch;
+}
+
+static uint32
+miniBswap32(uint32 v)
+{
+	return (v >> 24) | ((v >> 8) & 0x0000FF00u) |
+	       ((v << 8) & 0x00FF0000u) | (v << 24);
+}
+
+static void
+miniLeWord(uint8 *dst, float32 f)
+{
+	uint32 w;
+	memcpy(&w, &f, 4);
+	w = miniBswap32(w);
+	memcpy(dst, &w, 4);
+}
+
+static int
+miniFillLeBuffer(Geometry *geo, InstanceDataHeader *header)
+{
+	if(header->leBuffer == nil || geo->morphTargets[0].vertices == nil)
+		return 0;
+
+	V3d *pos = geo->morphTargets[0].vertices;
+	TexCoords *uv = geo->numTexCoordSets > 0 ? geo->texCoords[0] : nil;
+	uint8 *d = header->leBuffer;
+	for(uint32 i = 0; i < header->totalNumVertex; i++){
+		miniLeWord(d + 0, pos[i].x);
+		miniLeWord(d + 4, pos[i].y);
+		miniLeWord(d + 8, pos[i].z);
+		if(uv){
+			miniLeWord(d + MINI_LE_TEXOFF, uv[i].u);
+			miniLeWord(d + MINI_LE_TEXOFF + 4, uv[i].v);
+		}else{
+			memset(d + MINI_LE_TEXOFF, 0, 8);
+		}
+		d += MINI_LE_STRIDE;
+	}
+	return 1;
 }
 
 // Number of index-buffer entries one mesh contributes. Single source of truth
@@ -295,6 +350,9 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	MeshHeader *meshh = geo->meshHeader;
 	geo->instData = header;
 	header->platform = PLATFORM_MINI;
+	// rwNewT does not zero, and the render path treats any non-nil value as a
+	// valid direct-fetch buffer.
+	header->leBuffer = nil;
 
 	header->serialNumber = meshh->serialNum;
 	header->numMeshes = meshh->numMeshes;
@@ -997,6 +1055,28 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		}
 	}
 
+	// Direct fetch: build/refill the linear buffer after the native arrays are
+	// current. Only LOCKVERTICES/LOCKTEXCOORDS can invalidate it -- it holds
+	// positions and UV0 and nothing else, so normal, prelit and material edits
+	// leave it valid (CPU lighting writes colours into the native buffer).
+	if(miniDirectEnabled() && rwminiGetOptions()->vertexArrays &&
+	   Skin::get(geo) == nil){
+		if(header->leBuffer == nil){
+			header->leBuffer = rwNewT(uint8, header->totalNumVertex*MINI_LE_STRIDE,
+			                          MEMDUR_EVENT | ID_GEOMETRY);
+			if(!miniFillLeBuffer(geo, header)){
+				rwFree(header->leBuffer);
+				header->leBuffer = nil;
+			}
+		}else if(reinstance &&
+		         (geo->lockedSinceInst & (Geometry::LOCKVERTICES | Geometry::LOCKTEXCOORDS))){
+			if(!miniFillLeBuffer(geo, header)){
+				miniDeferFree(header->leBuffer);
+				header->leBuffer = nil;
+			}
+		}
+	}
+
 	// Coalesce equal-key material ranges into one draw each (see mergeRanges).
 	if(rwminiGetOptions()->drawSort)
 		mergeRanges(geo, header);
@@ -1354,8 +1434,17 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// RwMiniOptions::vertexArrays=0 forces the immediate fallback. (Verified on
 	// real PiStorm3D HW: GL_VERSION 1.1, glGetError clean, geometry renders.)
 	if(useArrays){
+		// Direct fetch: the library reads the 20-byte LE buffer in place. The
+		// colour slot stays interleaved in the native buffer because CPU
+		// lighting still writes there. Any array path that is not feeding an
+		// LE buffer must switch the global state back off.
+		int useLe = header->leBuffer != nil;
+		uint8 *posSrc = useLe ? header->leBuffer : vb + posOff;
+		uint8 *texSrc = useLe ? header->leBuffer + MINI_LE_TEXOFF : vb + texOff;
+		GLsizei posStride = useLe ? (GLsizei)MINI_LE_STRIDE : (GLsizei)stride;
+		miniSetDirectArrays(useLe);
 		glEnableClientState(GL_VERTEX_ARRAY);
-		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
+		glVertexPointer(3, GL_FLOAT, posStride, posSrc);
 		if(needsColor && hasCol){
 			glEnableClientState(GL_COLOR_ARRAY);
 			glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
@@ -1364,7 +1453,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		}
 		if(hasTex){
 			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-			glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, vb + texOff);
+			glTexCoordPointer(2, GL_FLOAT, posStride, texSrc);
 		}else{
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 		}
@@ -1376,8 +1465,10 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// >MGL_MAXVERTS (1024) vertices, i.e. for most model geometry.
 		// drawLockedWindows locks internally, so it must be gated on the same
 		// lockArrays master switch as the whole-geometry lock; otherwise
-		// lockArrays=0 would still lock via the windowed path.
-		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays;
+		// lockArrays=0 would still lock via the windowed path. Locked windows
+		// have no direct-fetch variant, so LE geometry skips them instead of
+		// feeding the library the 20-byte layout.
+		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays && !useLe;
 		if(!lockWin && rwminiGetOptions()->lockArrays)
 			glLockArrays(0, (GLsizei)header->totalNumVertex);
 
@@ -1436,6 +1527,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// Immediate-mode fallback (RwMiniOptions::vertexArrays=0 or oversized
 	// geometry). MiniGL's immediate vertex buffer is fixed at 256 entries, so
 	// chunk to 192 to stay clear of it and leave room for clipping.
+	miniSetDirectArrays(0);
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){
@@ -1624,6 +1716,10 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				}
 			}
 
+			// Both sources here are native-endian: the skinned scratch is
+			// filled by miniSkinBlend and the bind-pose source is the native
+			// interleaved buffer. Never treat either as direct fetch.
+			miniSetDirectArrays(0);
 			glEnableClientState(GL_VERTEX_ARRAY);
 			if(doSkin)
 				glVertexPointer(3, GL_FLOAT, 12, skinPos);
@@ -1705,6 +1801,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 	// Immediate fallback (where the array path did not fit): the CPU 4-weight
 	// blend is interleaved with the immediate submission.
+	miniSetDirectArrays(0);
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){
@@ -1925,6 +2022,9 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header) &&
 	                 matfxEnsureScratch(header->totalNumVertex);
 	int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays;
+	// The env pass supplies its own UV scratch and reads positions from the
+	// native interleaved buffer, so it is never a direct-fetch draw.
+	miniSetDirectArrays(0);
 	if(useArrays){
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);

@@ -1087,6 +1087,7 @@ im2DSubmit(PrimitiveType primType, Im2DVertex *verts, int32 numVertices,
 	   miniArrayPrimFits(primType == PRIMTYPETRIFAN, (int)count) &&
 	   miniArrayIndicesFit(indices, (int)count) &&
 	   (indices != nil || imSeqIndexEnsure(count) != nil)){
+		miniSetDirectArrays(0);
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(Im2DVertex), &verts[0].x);
 		glEnableClientState(GL_COLOR_ARRAY);
@@ -1216,6 +1217,7 @@ im3DSubmit(PrimitiveType primType, const uint16 *indices, int32 numIndices)
 	   miniArrayPrimFits(primType == PRIMTYPETRIFAN, (int)count) &&
 	   miniArrayIndicesFit(indices, (int)count) &&
 	   (indices != nil || imSeqIndexEnsure(count) != nil)){
+		miniSetDirectArrays(0);
 		glEnableClientState(GL_VERTEX_ARRAY);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(Im3DVertex), &verts[0].position.x);
 		glEnableClientState(GL_COLOR_ARRAY);

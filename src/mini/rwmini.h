@@ -195,6 +195,12 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 	uint32      litSerial;
 
 	InstanceData *inst;
+	// Linear-format copy of positions and UV0 for minigl.library 30.x direct
+	// fetch: three big-endian words per position, then two per texcoord, so
+	// the library can read 20 bytes per vertex instead of the native
+	// interleaved layout. Built lazily by the instance callback and only for
+	// unskinned geometry with directFetch + vertexArrays on. nil = native path.
+	uint8 *leBuffer;
 };
 
 class ObjPipeline : public rw::ObjPipeline
