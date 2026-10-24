@@ -150,11 +150,6 @@ struct InstanceData
 	Material *material;
 	bool32    vertexAlpha;
 	uint32    offset;	// byte offset into indexBuffer
-	// Set by the draw-sort merge when this entry coalesces >1 original
-	// material range. storeLitColors then iterates the index range (numIndex)
-	// instead of the [minVert,minVert+numVertices) span, because a merged span
-	// can cover vertices owned by another material.
-	bool32    merged;
 };
 
 struct InstanceDataHeader : rw::InstanceDataHeader

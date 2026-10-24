@@ -87,8 +87,6 @@ static const RwMiniOptions miniOptionDefaults = {
 	1,	/* vertexArrays */
 	1,	/* lockArrays */
 	1,	/* lockWin */
-	0,	/* motionBlur */
-	1,	/* drawSort */
 	0,	/* texUniq */
 	1,	/* matfx */
 	0,	/* windowed */

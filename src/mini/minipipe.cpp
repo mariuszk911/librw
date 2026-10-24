@@ -244,25 +244,27 @@ meshRangeIndexCount(Mesh *mesh, bool convert)
 }
 
 // Index capacity the index buffer needs. Normally the mesh header's total
-// index count; when the draw-sort pass converts triangle strips to triangle
-// lists so ranges can be concatenated, each strip of L vertices becomes
-// 3*(L-2) list indices. With drawsort off, no headroom is needed.
+// index count; when the locked-window path converts triangle strips to
+// triangle lists, each strip of L vertices becomes 3*(L-2) list indices.
+// Otherwise no headroom is needed.
 //
-// Only expand when the list form is actually consumed: the draw-sort merge
-// (GL_TRIANGLES only, and only when there is more than one range to consider)
-// or the locked-window submission (GL_TRIANGLES only, and only with client
-// arrays). Otherwise the expansion triples the index count for nothing.
+// Only expand when the list form is actually consumed: the locked-window
+// submission (GL_TRIANGLES only, and only with client arrays). Direct-fetch
+// geometry skips the locked windows, so expanding it would only triple the
+// index count for nothing.
 static bool
-meshRangesConvert(MeshHeader *meshh)
+meshRangesConvert(Geometry *geo)
 {
+	MeshHeader *meshh = geo->meshHeader;
 	if(meshh->flags != MeshHeader::TRISTRIP)
 		return 0;
-	if(rwminiGetOptions()->drawSort && meshh->numMeshes >= 2)
-		return 1;
-	if(rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays &&
-	   rwminiGetOptions()->vertexArrays)
-		return 1;
-	return 0;
+	if(!rwminiGetOptions()->lockWin || !rwminiGetOptions()->lockArrays ||
+	   !rwminiGetOptions()->vertexArrays)
+		return 0;
+	if(rwminiGetOptions()->directFetch && Skin::get(geo) == nil &&
+	   geo->morphTargets[0].vertices != nil)
+		return 0;
+	return 1;
 }
 
 static uint32
@@ -281,18 +283,14 @@ rangeIndexCapacity(Geometry *geo, bool convert)
 }
 
 // Fill header->inst (one entry per DFF mesh/material range) and the shared index
-// buffer from the geometry's mesh header, in the original mesh order. Also used
-// to restore the unmerged ranges before a reinstance pass, since the draw-sort
-// merge below collapses entries in place. `header->numMeshes` is reset to the
-// original count.
+// buffer from the geometry's mesh header, in the original mesh order.
+// `header->numMeshes` is the original count; ranges are never merged.
 //
-// On PiStorm3D with RwMiniOptions::drawSort (and more than one range) or with
-// RwMiniOptions::lockWin + client arrays, triangle-strip meshes are expanded
-// to triangle lists (winding preserved) so the merge pass can concatenate
-// ranges into one glDrawElements, or the locked-window path can submit them; a
+// With the locked-window path active, triangle-strip meshes are expanded to
+// triangle lists (winding preserved) so drawLockedWindows() can submit them; a
 // strip of L vertices becomes 3*(L-2) list indices.
 static void
-buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool resetAlpha)
+buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool convert)
 {
 	MeshHeader *meshh = geo->meshHeader;
 	InstanceData *inst = header->inst;
@@ -300,7 +298,6 @@ buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool resetAlpha)
 	uint32 n = meshh->numMeshes;
 	uint32 offset = 0;
 	uint32 maxBound = 0;
-	bool convert = meshRangesConvert(meshh);
 	header->primType = convert ? GL_TRIANGLES :
 		(meshh->flags == MeshHeader::TRISTRIP ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
 	header->numMeshes = n;
@@ -309,13 +306,7 @@ buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool resetAlpha)
 		                          &inst->minVert, &inst->numVertices);
 		assert(inst->minVert != 0xFFFFFFFF);
 		inst->material = mesh->material;
-		// On reinstance the vertex data is unchanged, so keep the previous
-		// per-mesh alpha flag: defaultInstanceCB only repopulates it when
-		// LOCKPRELIGHT is set, and clearing it would drop GL_BLEND for
-		// alpha-graded prelit meshes on an unrelated lock.
-		if(resetAlpha)
-			inst->vertexAlpha = 0;
-		inst->merged = 0;
+		inst->vertexAlpha = 0;
 		inst->offset = offset;
 		uint32 bound = inst->minVert + (uint32)inst->numVertices;
 		if(bound > maxBound) maxBound = bound;
@@ -366,10 +357,11 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
 
 	// Capacity may exceed the raw index count when strips are expanded to lists
-	// for the draw-sort merge; buildMeshRanges sets the used count.
-	header->indexBuffer = rwNewT(uint16, rangeIndexCapacity(geo, meshRangesConvert(meshh)),
+	// for the locked-window path; buildMeshRanges sets the used count.
+	bool convert = meshRangesConvert(geo);
+	header->indexBuffer = rwNewT(uint16, rangeIndexCapacity(geo, convert),
 	                             MEMDUR_EVENT | ID_GEOMETRY);
-	buildMeshRanges(geo, header, true);
+	buildMeshRanges(geo, header, convert);
 
 	header->vertexBuffer = nil;
 	header->numAttribs = 0;
@@ -700,231 +692,21 @@ storeLitVertex(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *c, uint32 vi
 }
 
 // Write lit*mat for one mesh's referenced vertices so the existing
-// array/immediate colour paths pick it up unchanged. An unmerged range tints
-// its [minVert,minVert+numVertices) span (the original path); a merged group
-// iterates its index range instead, because the merged span can cover vertices
-// owned by other materials and tinting those would corrupt their colour.
+// array/immediate colour paths pick it up unchanged. Each range tints its
+// [minVert,minVert+numVertices) span.
 static void
 storeLitColors(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *lit,
-               InstanceData *inst, const uint16 *idx, uint32 matPacked, bool prelit)
+               InstanceData *inst, uint32 matPacked, bool prelit)
 {
 	uint32 mr = (matPacked >> 24) & 0xFF;
 	uint32 mg = (matPacked >> 16) & 0xFF;
 	uint32 mb = (matPacked >> 8) & 0xFF;
 	uint32 ma = matPacked & 0xFF;
-	if(inst->merged){
-		int32 n = (int32)inst->numIndex;
-		for(int32 i = 0; i < n; i++){
-			uint32 vi = idx[i];
-			storeLitVertex(vb, colOff, stride, &lit[vi], vi, mr, mg, mb, ma, prelit);
-		}
-	}else{
-		int32 n = inst->numVertices;
-		for(int32 i = 0; i < n; i++){
-			uint32 vi = (uint32)inst->minVert + (uint32)i;
-			storeLitVertex(vb, colOff, stride, &lit[vi], vi, mr, mg, mb, ma, prelit);
-		}
+	int32 n = inst->numVertices;
+	for(int32 i = 0; i < n; i++){
+		uint32 vi = (uint32)inst->minVert + (uint32)i;
+		storeLitVertex(vb, colOff, stride, &lit[vi], vi, mr, mg, mb, ma, prelit);
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Draw-sort: coalesce a geometry's material ranges so one glDrawElements covers
-// all ranges that share the same render key (texture + material + blend).
-// The per-call cost of glDrawElements is flat (~60 us on PiStorm3D), so this is
-// the lever that reduces `draw`. Assets are untouched: this only reorders the
-// in-memory instance index buffer once per geometry at load.
-//
-// buildMeshRanges has already expanded triangle strips to triangle lists when
-// drawsort is on (concatenating two strips directly would join them into one
-// strip and corrupt geometry), so only GL_TRIANGLES reaches here. Opaque ranges
-// are stable-sorted by key; translucent ranges keep their original order (alpha
-// layering) and only coalesce when already adjacent. Indices are absolute into
-// the shared vertex buffer, so concatenating index ranges is valid; maxIndexBound
-// is unchanged.
-//
-// The key includes the Material pointer, not just its current packed colour:
-// drawSortAppendGroup keeps the first range's InstanceData (and hence material)
-// for the whole group, and the engine mutates shared materials at runtime
-// (respray, fades). Two material objects that happen to look identical now can
-// diverge later, so they must never share a merged group; that was the
-// wrong-material bug. Same-material ranges still merge.
-// ---------------------------------------------------------------------------
-
-static unsigned long drawSortGeos, drawSortBefore, drawSortAfter;
-
-struct DrawSortKey {
-	Texture *tex;
-	Material *mtl;	// material identity (never merge across objects)
-	uint32 mat;	// material packed colour (white unless MODULATE)
-	int blend;
-};
-
-static int
-drawSortKeyEqual(const DrawSortKey &a, const DrawSortKey &b)
-{
-	return a.tex == b.tex && a.mtl == b.mtl && a.mat == b.mat && a.blend == b.blend;
-}
-
-static int
-drawSortKeyGreater(const DrawSortKey &a, const DrawSortKey &b)
-{
-	if(a.tex != b.tex) return (uintptr)a.tex > (uintptr)b.tex;
-	if(a.mtl != b.mtl) return (uintptr)a.mtl > (uintptr)b.mtl;
-	if(a.mat != b.mat) return a.mat > b.mat;
-	return a.blend > b.blend;
-}
-
-// Append the group oop[g..h) as one InstanceData at output offset *outBytes.
-static void
-drawSortAppendGroup(InstanceData *nin, uint32 *m, uint16 *nib, uint32 *outBytes,
-                    InstanceData *inst, uint16 *ib, const uint32 *order, uint32 g, uint32 h)
-{
-	InstanceData e = inst[order[g]];
-	e.offset = *outBytes;
-	e.numIndex = 0;
-	// A merged entry inherits the first range's vertexAlpha unless ORed here.
-	// Opaque groups cannot mix (blend is part of the draw-sort key), but adjacent
-	// translucent ranges can, and a hidden alpha range in a merged entry would
-	// silently lose GL_BLEND.
-	e.vertexAlpha = 0;
-	if(inst[order[g]].vertexAlpha)
-		e.vertexAlpha = 1;
-	uint32 minV = e.minVert, maxV = e.minVert + e.numVertices;
-	for(uint32 t = g; t < h; t++){
-		InstanceData *s = &inst[order[t]];
-		if(s->vertexAlpha)
-			e.vertexAlpha = 1;
-		memcpy((uint8*)nib + *outBytes, (uint8*)ib + s->offset, s->numIndex*2);
-		*outBytes += s->numIndex*2;
-		e.numIndex += s->numIndex;
-		uint32 lo = s->minVert, hi = s->minVert + s->numVertices;
-		if(lo < minV) minV = lo;
-		if(hi > maxV) maxV = hi;
-	}
-	e.minVert = minV;
-	e.numVertices = maxV - minV;
-	e.merged = (h - g) > 1 ? 1 : 0;
-	nin[(*m)++] = e;
-}
-
-// Grow-only scratch reused for the merged output index buffer and the merge's
-// per-call key/order/merged-inst arrays, so a geometry's merge (and every
-// reinstance re-merge) does not allocate+free its work buffers each time.
-static uint16 *drawSortScratch;
-static uint32 drawSortScratchCap;
-static uint8 *drawSortWork;
-static uint32 drawSortWorkCap;
-
-static void
-mergeRanges(Geometry *geo, InstanceDataHeader *header)
-{
-	uint32 n = header->numMeshes;
-	if(n < 2 || header->primType != GL_TRIANGLES)
-		return;
-
-	InstanceData *inst = header->inst;
-	uint16 *ib = header->indexBuffer;
-	uint32 totalIndex = header->totalNumIndex ? header->totalNumIndex : 1;
-
-	// One combined grow-only buffer for the key/order/merged-inst arrays.
-	uint32 workSize = n*(sizeof(DrawSortKey) + 2*sizeof(uint32) + sizeof(InstanceData));
-	if(drawSortWorkCap < workSize){
-		uint8 *p = (uint8*)rwMalloc(workSize, MEMDUR_GLOBAL);
-		if(p == nil)
-			return;	// out of memory: keep the unsorted header
-		if(drawSortWork)
-			rwFree(drawSortWork);
-		drawSortWork = p;
-		drawSortWorkCap = workSize;
-	}
-	uint8 *work = drawSortWork;
-	DrawSortKey *key = (DrawSortKey*)work;
-	uint32 *oop = (uint32*)(key + n);
-	uint32 *trn = oop + n;
-	InstanceData *nin = (InstanceData*)(trn + n);
-
-	if(drawSortScratchCap < totalIndex){
-		uint16 *p = (uint16*)rwMalloc(totalIndex*2, MEMDUR_GLOBAL);
-		if(p == nil)
-			return;	// out of memory: keep the unsorted header
-		if(drawSortScratch)
-			rwFree(drawSortScratch);
-		drawSortScratch = p;
-		drawSortScratchCap = totalIndex;
-	}
-	uint16 *nib = drawSortScratch;
-
-	uint32 noop = 0, ntrn = 0;
-	for(uint32 i = 0; i < n; i++){
-		Material *m = inst[i].material;
-		key[i].tex = m->texture;
-		key[i].mtl = m;
-		// Include material colour unconditionally: storeLitColors applies it to
-		// both prelit and non-prelit geometry, so a group must not span ranges
-		// with different colours. It is white unless the geometry is MODULATE.
-		key[i].mat = materialPackedRGBA(geo->flags, m->color);
-		key[i].blend = meshNeedsBlend(&inst[i], m) ? 1 : 0;
-		if(key[i].blend == 0)
-			oop[noop++] = i;
-		else
-			trn[ntrn++] = i;
-	}
-
-	// Stable insertion sort of the opaque ranges by key (n is small, load-time).
-	for(uint32 i = 1; i < noop; i++){
-		uint32 v = oop[i];
-		uint32 j = i;
-		while(j > 0 && drawSortKeyGreater(key[oop[j - 1]], key[v])){
-			oop[j] = oop[j - 1];
-			j--;
-		}
-		oop[j] = v;
-	}
-
-	uint32 m = 0;
-	uint32 outBytes = 0;
-	uint32 g = 0;
-	while(g < noop){
-		uint32 h = g + 1;
-		while(h < noop && drawSortKeyEqual(key[oop[g]], key[oop[h]]))
-			h++;
-		drawSortAppendGroup(nin, &m, nib, &outBytes, inst, ib, oop, g, h);
-		g = h;
-	}
-	// Translucent: original order preserved, merge only adjacent equal keys.
-	// The opaque/translucent partition itself is fixed at instancing time, so a
-	// material that turns translucent later (runtime fades) still blends
-	// correctly (the renderCB re-evaluates meshNeedsBlend per draw) but keeps
-	// its opaque-batch position. With Material* in the key such a group can only
-	// hold that one material, so the exposure is a whole atomic, not mixed
-	// material ranges.
-	for(g = 0; g < ntrn; ){
-		uint32 h = g + 1;
-		while(h < ntrn && drawSortKeyEqual(key[trn[g]], key[trn[h]]))
-			h++;
-		drawSortAppendGroup(nin, &m, nib, &outBytes, inst, ib, trn, g, h);
-		g = h;
-	}
-
-	memcpy(ib, nib, outBytes);
-	memcpy(inst, nin, m*sizeof(InstanceData));
-	header->numMeshes = m;
-
-	drawSortGeos++;
-	drawSortBefore += n;
-	drawSortAfter += m;
-}
-
-// Aggregate dump for the draw-sort pass, called from CStreaming::Shutdown.
-// Always defined (the caller is engine code); a no-op unless at least one
-// geometry was merged.
-extern "C" void
-miniDrawSortDump(void)
-{
-	if(drawSortGeos == 0)
-		return;
-	miniLog("mini: drawsort: geometries=%lu ranges %lu -> %lu",
-	        drawSortGeos, drawSortBefore, drawSortAfter);
 }
 
 void
@@ -934,11 +716,6 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	bool isPrelit = !!(geo->flags & Geometry::PRELIT);
 	bool isLit = geoNeedsLitColor(geo->flags);
 	bool needsColor = isPrelit || isLit;
-
-	// The draw-sort merge collapses inst[] in place, so a reinstance pass must
-	// first restore the original per-mesh ranges from the mesh header.
-	if(reinstance)
-		buildMeshRanges(geo, header, false);
 
 	if(!reinstance){
 		AttribDesc tmpAttribs[12];
@@ -1081,10 +858,6 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 			}
 		}
 	}
-
-	// Coalesce equal-key material ranges into one draw each (see mergeRanges).
-	if(rwminiGetOptions()->drawSort)
-		mergeRanges(geo, header);
 }
 
 void
@@ -1509,7 +1282,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 			}
 			const uint16 *idx = (uint16*)header->indexBuffer + ainst->offset/2;
 			if(isLit && storeColors)
-				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, idx, mc, isPrelit);
+				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, mc, isPrelit);
 			if(lockWin && header->primType == GL_TRIANGLES)
 				drawLockedWindows(idx, (int32)ainst->numIndex);
 			else
@@ -1547,7 +1320,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 
 		const uint16 *idx = (uint16*)header->indexBuffer + inst->offset/2;
 		if(isLit && storeColors)
-			storeLitColors(vb, colOff, stride, atomic->litColors, inst, idx, materialPackedRGBA(flags, m->color), isPrelit);
+			storeLitColors(vb, colOff, stride, atomic->litColors, inst, materialPackedRGBA(flags, m->color), isPrelit);
 		int32 numIndex = (int32)inst->numIndex;
 		bool isStrip = header->primType == GL_TRIANGLE_STRIP;
 		for(int32 first = 0; first < numIndex; ){

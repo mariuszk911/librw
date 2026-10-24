@@ -899,54 +899,12 @@ showRaster(Raster *raster, uint32 flags)
 bool32
 rasterRenderFast(Raster *raster, int32 x, int32 y)
 {
-	// minigl.library 29.x implements glCopyTexSubImage2D, so a CAMERA raster can
-	// be captured into a CAMERATEXTURE -- the CMBlur trails accumulation buffer.
-	//
-	// Offset math: anchor the copy to the BOTTOM of the POT texture, like librw's
-	// gl3 backend. MiniGL's readback is bottom-up while its texture upload is
-	// top-down, and the engine compensates the resulting mirror by flipping V on
-	// the overlay quads (CMBlur::FlipOverlayV). The flipped quads sample the
-	// bottom screenH rows of the texture, so that is where the frame must land;
-	// anchoring at the top instead left the ghost sampling stale rows (a small
-	// Y offset with a trash band at the screen edge).
-	Raster *src = raster;
-	Raster *dst = Raster::getCurrentContext();
-	if(dst == nil || !rwminiGetOptions()->motionBlur)
-		return 0;
-	MiniRaster *natdst = GETMINIRASTEREXT(dst);
-
-	switch(dst->type){
-	case Raster::NORMAL:
-	case Raster::TEXTURE:
-	case Raster::CAMERATEXTURE:
-		if(src->type == Raster::CAMERA){
-			glBindTexture(GL_TEXTURE_2D, natdst->texid);
-			// MiniGL's glCopyTexSubImage2D is a CPU ReadPixels + TexSubImage;
-			// if the destination texture is unusable it records a GL error
-			// (the library stores the first error until glGetError clears it).
-			// Clear any stale error, then treat a recorded error as failure so
-			// CMBlur keeps the front buffer invalid instead of sampling garbage.
-			glGetError();
-			glCopyTexSubImage2D(GL_TEXTURE_2D, 0, x, (dst->height - src->height) - y,
-				0, 0, src->width, src->height);
-			GLenum err = glGetError();
-			// The copy left the destination texture bound; re-issue the
-			// mirrored stage-0 binding so the next draw does not sample it by
-			// accident (currentTextureRaster is unchanged by this operation).
-			restoreTextureBinding();
-			{
-				static int logged;
-				if(err != GL_NO_ERROR){
-					if(!logged){ logged = 1; miniLog("mini: mblur capture failed (glGetError)"); }
-					return 0;
-				}
-				if(!logged){ logged = 1; miniLog("mini: mblur capture ok (%dx%d texid=%u)",
-					(int)src->width, (int)src->height, (unsigned)natdst->texid); }
-			}
-			return 1;
-		}
-		break;
-	}
+	// MINI has no GPU render-to-texture. glCopyTexSubImage2D is a full-screen
+	// CPU readback + upload, so front-buffer capture is not supported. Report
+	// failure so CMBlur never samples an uninitialised front buffer.
+	(void)raster;
+	(void)x;
+	(void)y;
 	return 0;
 }
 

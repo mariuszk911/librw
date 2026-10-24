@@ -63,8 +63,6 @@ typedef struct RwMiniOptions {
 	int vertexArrays;	/* client-array/indexed draws (glDrawElements) */
 	int lockArrays;		/* glLockArrays around the mesh loop */
 	int lockWin;		/* locked <=1024-vertex draw windows */
-	int motionBlur;		/* front-buffer capture for CMBlur */
-	int drawSort;		/* coalesce equal-key material ranges */
 	int texUniq;		/* per-frame distinct-texture census (diagnostic) */
 	int matfx;		/* MatFX ENVMAP reflection pass */
 	int windowed;		/* open on the Workbench screen */

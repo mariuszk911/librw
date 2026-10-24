@@ -32,7 +32,7 @@ provides **weak** defaults, so librw builds and links standalone:
 - `rwminiHostLog`, `rwminiHostDelay`, `rwminiHostFrontScreen` -- weak no-ops.
 - `rwminiHostFopen` -- weak default is the C library's `fopen`.
 - `RwMiniOptions` / `rwminiSetOptions` -- the render-path feature switches
-  (`vertexArrays`, `lockArrays`, `lockWin`, `motionBlur`, `drawSort`, `texUniq`,
+  (`vertexArrays`, `lockArrays`, `lockWin`, `motionBlur`, `texUniq`,
   `matfx`, `windowed`; CPU per-vertex LIGHT shading is unconditional). An
   application supplies strong definitions and calls `rwminiSetOptions()` before
   opening the device.
