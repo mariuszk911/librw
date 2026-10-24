@@ -137,6 +137,11 @@ enum AttribIndices
 	ATTRIB_TEXCOORDS0,
 };
 
+// Direct-fetch vertex layout: 3 big-endian float words for the position
+// followed by 2 for UV0. Fixed by the library, not a free choice.
+#define MINI_LE_STRIDE	20
+#define MINI_LE_TEXOFF	12
+
 struct InstanceData
 {
 	uint32    numIndex;
@@ -229,6 +234,13 @@ extern uint32 miniCpuNonPrelitModAtomics;	// CPU-lit, !PRELIT, MODULATE
 // renderCBs and the Im2D/Im3D array path so the bounds cannot drift.
 void drawIndexedChunks(uint32 primType, const uint16 *idx, int32 numIndex);
 void *destroyNativeData(void *object, int32, int32);
+
+// Toggle MGL_ARRAY_TRANSFORMATIONS, cached so unchanged draws cost no GL call.
+// Every client-array path that is not feeding a direct-fetch buffer must call
+// miniSetDirectArrays(0): the state is global and leaks between draws.
+void miniSetDirectArrays(int on);
+// Forget the cached direct-fetch state (new context, unknown default).
+void miniResetDirectArrays(void);
 
 // Cached fixed-function state. The renderCBs toggle per-material alpha blending
 // thousands of times a frame, and the engine sets blend/cull far more often than

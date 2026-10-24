@@ -54,6 +54,32 @@ miniLock(void)
 
 MiniCaps miniCaps;
 
+// Direct-fetch draw state (MGL_ARRAY_TRANSFORMATIONS). It is global GL state,
+// so every client-array path must set it explicitly; the cache only skips a
+// redundant GL call when consecutive draws agree. -1 means unknown: a fresh
+// context does not document its default, so miniResetDirectArrays() forces the
+// next path to issue the call instead of assuming "off".
+static int miniDirectArrayState = -1;
+
+void
+miniResetDirectArrays(void)
+{
+	miniDirectArrayState = -1;
+}
+
+void
+miniSetDirectArrays(int on)
+{
+	on = on != 0;
+	if(on == miniDirectArrayState)
+		return;
+	miniDirectArrayState = on;
+	if(on)
+		glDisable(MGL_ARRAY_TRANSFORMATIONS);
+	else
+		glEnable(MGL_ARRAY_TRANSFORMATIONS);
+}
+
 // Per-frame render stats (rwministats.h). Collection is off by default: the
 // render passes gate their counters and clock reads on miniStatsEnabled, so the
 // shipping path never touches rwminiHostMicros(). showRaster publishes cur into
@@ -1446,6 +1472,12 @@ initMiniGL(void)
 	}
 
 	miniLog("mini: GL_VERSION=%s", (const char*)glGetString(GL_VERSION));
+	// The renderer string identifies the direct-fetch backend (VideoCore.card
+	// 2.0 vs the 29.x fallback); a bring-up log is not complete without it.
+	miniLog("mini: GL_RENDERER=%s", (const char*)glGetString(GL_RENDERER));
+	// A fresh context's MGL_ARRAY_TRANSFORMATIONS default is undocumented; make
+	// the first array path issue the call rather than trust the cache.
+	miniResetDirectArrays();
 
 	// minigl.library defaults to MGL_LOCK_MANUAL: the display must be locked
 	// before any hardware-touching GL call (texture upload, draw, clear).

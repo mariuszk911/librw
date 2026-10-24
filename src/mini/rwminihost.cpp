@@ -92,6 +92,7 @@ static const RwMiniOptions miniOptionDefaults = {
 	0,	/* texUniq */
 	1,	/* matfx */
 	0,	/* windowed */
+	0,	/* directFetch */
 };
 
 static RwMiniOptions miniOptions = miniOptionDefaults;

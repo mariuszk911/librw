@@ -68,6 +68,11 @@ typedef struct RwMiniOptions {
 	int texUniq;		/* per-frame distinct-texture census (diagnostic) */
 	int matfx;		/* MatFX ENVMAP reflection pass */
 	int windowed;		/* open on the Workbench screen */
+	/* Feed positions/UV0 from a linear-format buffer and let the library's
+	 * direct fetch use it in place (MGL_ARRAY_TRANSFORMATIONS). Only unskinned
+	 * geometry has such a buffer; every other client-array path must switch
+	 * the shared GL state back off. Needs minigl.library 30.x. */
+	int directFetch;
 } RwMiniOptions;
 
 /* Install the host's options (copied). Pass nil to restore the defaults. Must
