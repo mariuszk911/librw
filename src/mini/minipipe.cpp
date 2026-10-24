@@ -122,10 +122,15 @@ miniDeferFree(void *p)
 	if(deferCount[deferGen] == deferCap[deferGen]){
 		uint32 cap = deferCap[deferGen] ? deferCap[deferGen]*2 : 64;
 		void **list = (void**)rwMalloc(cap*sizeof(void*), MEMDUR_GLOBAL);
-		// Out of memory: fall back to freeing now. Leaking instead would be
-		// worse, and this is exactly the pre-direct-fetch behaviour.
+		// Growing the queue failed. Freeing now would be exactly the
+		// use-after-free direct fetch exists to prevent, so drop the pointer
+		// instead: bounded to one generation, and only under OOM.
 		if(list == nil){
-			rwFree(p);
+			static int logged;
+			if(!logged){
+				logged = 1;
+				miniLog("mini: deferred free list OOM; leaking instance buffers");
+			}
 			return;
 		}
 		if(deferCount[deferGen] > 0)
@@ -1467,9 +1472,13 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// lockArrays master switch as the whole-geometry lock; otherwise
 		// lockArrays=0 would still lock via the windowed path. Locked windows
 		// have no direct-fetch variant, so LE geometry skips them instead of
-		// feeding the library the 20-byte layout.
+		// feeding the library the 20-byte layout. The whole-geometry lock is
+		// skipped for LE too: MiniGL refuses glLockArrays while the transform
+		// pipeline is disabled (GL_INVALID_OPERATION), which would also make the
+		// paired glUnlockArrays error on a range that was never locked.
 		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays && !useLe;
-		if(!lockWin && rwminiGetOptions()->lockArrays)
+		int doLock = !lockWin && rwminiGetOptions()->lockArrays && !useLe;
+		if(doLock)
 			glLockArrays(0, (GLsizei)header->totalNumVertex);
 
 		// Skip redundant texture/material/blend state. Scoped to this renderCB
@@ -1510,7 +1519,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 			ainst++;
 		}
 
-		if(!lockWin && rwminiGetOptions()->lockArrays)
+		if(doLock)
 			glUnlockArrays();
 
 		// Leave no client-array state set for the later 2D pass.

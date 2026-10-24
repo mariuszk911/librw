@@ -1604,6 +1604,12 @@ static int
 termMiniGL(void)
 {
 	mglDeleteContext();
+	// No flip follows this teardown, so nothing would retire the queued
+	// instance buffers. Free both generations now, after the context is gone:
+	// otherwise a video-mode switch carries the old world's buffers alongside
+	// the new one until the new session's first two flips.
+	miniRetireDeferredFrees();
+	miniRetireDeferredFrees();
 	mglApiClose();
 	// mglApiClose() closed the MiniGL backend libraries; force a fresh
 	// mglApiOpen + mode enumeration on the next DEVICEOPEN (see _psSetVideoMode).
