@@ -267,6 +267,221 @@ miniDecompressDXT5(unsigned char *adst, int w, int h, const unsigned char *src)
 	}
 }
 
+// --- Fused DXT -> raster decode (MINI readNativeTexture) --------------------
+// The legacy path decoded into a tightly packed 32-bit Image and rasterFromImage
+// then copied/packed it into the raster. These writers produce the final raster
+// bytes directly: 3-byte RGB for opaque DXT1 (the 98.5% stock case) or 4-byte
+// RGBA otherwise. The color math is identical to the decoders above; the host
+// test compares every byte against the legacy decode + pack.
+//
+// dst must be 4-byte aligned for dstBpp==4; the MINI raster stride is
+// width*4 and width is a multiple of 4 here, so it always is.
+
+inline void
+miniStoreRGBA(unsigned char *dst, unsigned int v)
+{
+#ifdef BIGENDIAN
+	*(unsigned int *)(void *)dst = v;
+#else
+	dst[0] = (unsigned char)(v >> 24);
+	dst[1] = (unsigned char)(v >> 16);
+	dst[2] = (unsigned char)(v >> 8);
+	dst[3] = (unsigned char)v;
+#endif
+}
+
+// The four DXT color words in R,G,B,A byte order. c[3] is transparent black in
+// DXT1's three-color mode; c[] always has alpha 0xFF for the other entries so a
+// DXT3 writer can OR in the per-texel alpha.
+inline void
+miniDXTColorWords(unsigned int col0, unsigned int col1, int fourColor,
+                  unsigned int c[4])
+{
+	unsigned int r0 = ((col0 >> 11) & 0x1F) * 0xFF / 0x1F;
+	unsigned int g0 = ((col0 >> 5) & 0x3F) * 0xFF / 0x3F;
+	unsigned int b0 = (col0 & 0x1F) * 0xFF / 0x1F;
+	unsigned int r1 = ((col1 >> 11) & 0x1F) * 0xFF / 0x1F;
+	unsigned int g1 = ((col1 >> 5) & 0x3F) * 0xFF / 0x3F;
+	unsigned int b1 = (col1 & 0x1F) * 0xFF / 0x1F;
+
+	c[0] = (r0 << 24) | (g0 << 16) | (b0 << 8) | 0xFF;
+	c[1] = (r1 << 24) | (g1 << 16) | (b1 << 8) | 0xFF;
+	if(fourColor){
+		unsigned int r2 = (2*r0 + 1*r1) / 3;
+		unsigned int g2 = (2*g0 + 1*g1) / 3;
+		unsigned int b2 = (2*b0 + 1*b1) / 3;
+		unsigned int r3 = (1*r0 + 2*r1) / 3;
+		unsigned int g3 = (1*g0 + 2*g1) / 3;
+		unsigned int b3 = (1*b0 + 2*b1) / 3;
+		c[2] = (r2 << 24) | (g2 << 16) | (b2 << 8) | 0xFF;
+		c[3] = (r3 << 24) | (g3 << 16) | (b3 << 8) | 0xFF;
+	}else{
+		unsigned int r2 = (r0 + r1) / 2;
+		unsigned int g2 = (g0 + g1) / 2;
+		unsigned int b2 = (b0 + b1) / 2;
+		c[2] = (r2 << 24) | (g2 << 16) | (b2 << 8) | 0xFF;
+		c[3] = 0;
+	}
+}
+
+inline void
+miniDecompressDXT1To(unsigned char *dst, int dstStride, int dstBpp,
+                     int w, int h, const unsigned char *src)
+{
+	if((dstBpp != 3 && dstBpp != 4) || (w & 3) || (h & 3))
+		return;
+	int bw = w / 4;
+	for(int by = 0; by < h; by += 4){
+		for(int bx = 0; bx < w; bx += 4){
+			const unsigned char *blk = src + ((by/4)*bw + bx/4)*8;
+			unsigned int col0 = miniReadLE16(blk);
+			unsigned int col1 = miniReadLE16(blk + 2);
+			unsigned int c[4];
+			miniDXTColorWords(col0, col1, col0 > col1, c);
+			unsigned int idxw = miniReadLE32(blk + 4);
+			for(int y = 0; y < 4; y++){
+				unsigned int rowIdx = idxw & 0xFF;
+				idxw >>= 8;
+				unsigned char *row = dst + (by + y)*dstStride + bx*dstBpp;
+				if(dstBpp == 4){
+					for(int x = 0; x < 4; x++){
+						miniStoreRGBA(row + x*4, c[rowIdx & 3]);
+						rowIdx >>= 2;
+					}
+				}else{
+					for(int x = 0; x < 4; x++){
+						unsigned int v = c[rowIdx & 3];
+						row[x*3 + 0] = (unsigned char)(v >> 24);
+						row[x*3 + 1] = (unsigned char)(v >> 16);
+						row[x*3 + 2] = (unsigned char)(v >> 8);
+						rowIdx >>= 2;
+					}
+				}
+			}
+		}
+	}
+}
+
+inline void
+miniDecompressDXT3To(unsigned char *dst, int dstStride, int dstBpp,
+                     int w, int h, const unsigned char *src)
+{
+	if((dstBpp != 3 && dstBpp != 4) || (w & 3) || (h & 3))
+		return;
+	int bw = w / 4;
+	for(int by = 0; by < h; by += 4){
+		for(int bx = 0; bx < w; bx += 4){
+			const unsigned char *blk = src + ((by/4)*bw + bx/4)*16;
+			unsigned char av[16];
+			for(int k = 0; k < 16; k++){
+				unsigned int nib = (blk[k >> 1] >> ((k & 1) * 4)) & 0xF;
+				av[k] = (unsigned char)((nib << 4) | nib);
+			}
+			unsigned int c[4];
+			miniDXTColorWords(miniReadLE16(blk + 8), miniReadLE16(blk + 10),
+			                  1, c);
+			unsigned int idxw = miniReadLE32(blk + 12);
+			for(int y = 0; y < 4; y++){
+				unsigned int rowIdx = idxw & 0xFF;
+				idxw >>= 8;
+				unsigned char *row = dst + (by + y)*dstStride + bx*dstBpp;
+				if(dstBpp == 4){
+					for(int x = 0; x < 4; x++){
+						unsigned int v = (c[rowIdx & 3] & 0xFFFFFF00u) |
+						                 av[y*4 + x];
+						miniStoreRGBA(row + x*4, v);
+						rowIdx >>= 2;
+					}
+				}else{
+					for(int x = 0; x < 4; x++){
+						unsigned int v = c[rowIdx & 3];
+						row[x*3 + 0] = (unsigned char)(v >> 24);
+						row[x*3 + 1] = (unsigned char)(v >> 16);
+						row[x*3 + 2] = (unsigned char)(v >> 8);
+						rowIdx >>= 2;
+					}
+				}
+			}
+		}
+	}
+}
+
+/*
+ * Block-level alpha probe for the fused path. Returns exactly the flags the
+ * legacy Image::hasAlpha() + imageHasSmoothAlpha() pair would see after the
+ * decode: DXT1 alpha is 0/255 (index 3 in a col0<=col1 block), DXT3 is 4-bit,
+ * DXT5 is interpolated. Used to pick C888 vs C8888 before decoding, so no
+ * 32-bit Image or alpha scan is needed.
+ */
+inline void
+miniDXTAlphaFlags(int type, const unsigned char *src, int w, int h,
+                  int *hasAlpha, int *hasSmoothAlpha)
+{
+	int any = 0, smooth = 0;
+	if((w & 3) || (h & 3)){
+		if(hasAlpha) *hasAlpha = 0;
+		if(hasSmoothAlpha) *hasSmoothAlpha = 0;
+		return;
+	}
+	int blocks = (w * h) / 16;
+
+	if(type == 1){
+		for(int b = 0; b < blocks; b++){
+			const unsigned char *p = src + b*8;
+			if(miniReadLE16(p) <= miniReadLE16(p + 2)){
+				unsigned int idx = miniReadLE32(p + 4);
+				for(int k = 0; k < 16; k++)
+					if(((idx >> (2*k)) & 3) == 3){
+						any = 1;
+						break;
+					}
+			}
+			if(any)
+				break;
+		}
+	}else if(type == 3){
+		for(int b = 0; b < blocks; b++){
+			const unsigned char *p = src + b*16;
+			for(int k = 0; k < 16; k++){
+				unsigned int a = (p[k >> 1] >> ((k & 1) * 4)) & 0xF;
+				if(a != 0xF) any = 1;
+				if(a != 0 && a != 0xF) smooth = 1;
+			}
+			if(smooth)
+				break;
+		}
+	}else if(type == 5){
+		for(int b = 0; b < blocks; b++){
+			const unsigned char *p = src + b*16;
+			unsigned int a0 = p[0], a1 = p[1], av[8];
+			av[0] = a0;
+			av[1] = a1;
+			if(a0 > a1){
+				av[2] = (6*a0 + 1*a1)/7; av[3] = (5*a0 + 2*a1)/7;
+				av[4] = (4*a0 + 3*a1)/7; av[5] = (3*a0 + 4*a1)/7;
+				av[6] = (2*a0 + 5*a1)/7; av[7] = (1*a0 + 6*a1)/7;
+			}else{
+				av[2] = (4*a0 + 1*a1)/5; av[3] = (3*a0 + 2*a1)/5;
+				av[4] = (2*a0 + 3*a1)/5; av[5] = (1*a0 + 4*a1)/5;
+				av[6] = 0; av[7] = 0xFF;
+			}
+			unsigned long long bits = 0;
+			for(int i = 0; i < 6; i++)
+				bits |= (unsigned long long)p[2 + i] << (8*i);
+			for(int k = 0; k < 16; k++){
+				unsigned int a = av[(bits >> (3*k)) & 7];
+				if(a != 0xFF) any = 1;
+				if(a != 0 && a != 0xFF) smooth = 1;
+			}
+			if(smooth)
+				break;
+		}
+	}
+
+	if(hasAlpha) *hasAlpha = any;
+	if(hasSmoothAlpha) *hasSmoothAlpha = smooth;
+}
+
 // --- Colour / platform conversions (raster.cpp:226-338) --------------------
 inline void
 miniConvRGBA8888fromRGBA8888(unsigned char *out, const unsigned char *in)
@@ -473,6 +688,109 @@ miniHalveRGBA(const unsigned char *src, int sw, int sh, unsigned char *dst)
 			unsigned char *d = dst + (y*nw + x)*4;
 			d[0] = r/n; d[1] = g/n; d[2] = b/n; d[3] = a/n;
 		}
+	}
+}
+
+// --- Raster row copies (miniraster.cpp rasterFromImage fast paths) ----------
+// These are the exact byte moves used when the source Image format already
+// matches the destination raster (or only needs the alpha byte added/dropped).
+// Keeping them here lets the host test run the same code as the target.
+inline void
+miniCopyRGBA8888Row(unsigned char *dst, const unsigned char *src, int width)
+{
+	memcpy(dst, src, (size_t)width * 4);
+}
+
+inline void
+miniCopyRGB888Row(unsigned char *dst, const unsigned char *src, int width)
+{
+	memcpy(dst, src, (size_t)width * 3);
+}
+
+// Opaque 32-bit source -> C888: keep R,G,B, drop alpha.
+inline void
+miniPackRGB888fromRGBA8888Row(unsigned char *dst, const unsigned char *src,
+                              int width)
+{
+	for(int x = 0; x < width; x++){
+		dst[0] = src[0];
+		dst[1] = src[1];
+		dst[2] = src[2];
+		src += 4;
+		dst += 3;
+	}
+}
+
+// RGB888 source -> RGBA8888: add an opaque alpha byte.
+inline void
+miniExpandRGBA8888fromRGB888Row(unsigned char *dst, const unsigned char *src,
+                                int width)
+{
+	for(int x = 0; x < width; x++){
+		dst[0] = src[0];
+		dst[1] = src[1];
+		dst[2] = src[2];
+		dst[3] = 0xFF;
+		src += 3;
+		dst += 4;
+	}
+}
+
+// Merged Image::hasAlpha()/imageHasSmoothAlpha() scan. The old path scanned
+// the image twice for 1-bit-alpha textures (hasAlpha, then smooth) and once
+// for opaque ones; this is one pass. Semantics are byte-identical:
+//   hasAlpha        : any alpha byte != 0xFF (32-bit), alpha bit clear
+//                     (16-bit), or used palette alpha != 0xFF (8-bit)
+//   hasSmoothAlpha  : any alpha outside {0x00, 0xFF}; only 32-bit images can
+//                     produce it, matching the old imageHasSmoothAlpha()
+inline void
+miniImageAlphaFlags(const unsigned char *pixels, int width, int height,
+                    int bpp, int stride, int depth,
+                    const unsigned char *palette,
+                    int *hasAlpha, int *hasSmoothAlpha)
+{
+	*hasAlpha = 0;
+	*hasSmoothAlpha = 0;
+	if(pixels == 0)
+		return;
+
+	if(depth == 32){
+		int smooth = 0, any = 0;
+		for(int y = 0; y < height && !smooth; y++){
+			const unsigned char *line = pixels + y*stride;
+			for(int x = 0; x < width; x++){
+				unsigned a = line[3];
+				if(a != 0xFF)
+					any = 1;
+				if(a != 0 && a != 0xFF){
+					smooth = 1;
+					break;
+				}
+				line += bpp;
+			}
+		}
+		*hasAlpha = any;
+		*hasSmoothAlpha = smooth;
+	}else if(depth == 16){
+		unsigned ret = 0xFF;
+		for(int y = 0; y < height; y++){
+			const unsigned char *line = pixels + y*stride;
+			for(int x = 0; x < width; x++){
+				ret &= line[1] & 0x80;
+				line += bpp;
+			}
+		}
+		*hasAlpha = ret != 0x80;
+	}else if(depth <= 8 && palette){
+		unsigned ret = 0xFF;
+		for(int y = 0; y < height; y++){
+			const unsigned char *line = pixels + y*stride;
+			for(int x = 0; x < width; x++){
+				ret &= palette[*line*4+3];
+				line += bpp;
+			}
+		}
+		*hasAlpha = ret != 0xFF;
 	}
 }
 

@@ -296,25 +296,6 @@ imageFindRasterFormat(Image *img, int32 type,
 	return 1;
 }
 
-static bool32
-imageHasSmoothAlpha(Image *img)
-{
-	if(img->pixels == nil)
-		return 0;
-	if(img->depth == 32){
-		for(int y = 0; y < img->height; y++){
-			uint8 *line = img->pixels + y*img->stride;
-			for(int x = 0; x < img->width; x++){
-				uint8 a = line[3];
-				if(a != 0 && a != 255)
-					return 1;
-				line += img->bpp;
-			}
-		}
-	}
-	return 0;
-}
-
 bool32
 rasterFromImage(Raster *raster, Image *image)
 {
@@ -364,9 +345,12 @@ rasterFromImage(Raster *raster, Image *image)
 		return 0;
 	}
 
-	bool hasAlpha = image->hasAlpha();
-	ras->hasAlpha = hasAlpha;
-	ras->hasSmoothAlpha = hasAlpha && imageHasSmoothAlpha(image);
+	int hasAlpha, hasSmoothAlpha;
+	miniImageAlphaFlags(image->pixels, image->width, image->height,
+	                    image->bpp, image->stride, image->depth,
+	                    image->palette, &hasAlpha, &hasSmoothAlpha);
+	ras->hasAlpha = hasAlpha != 0;
+	ras->hasSmoothAlpha = hasSmoothAlpha != 0;
 
 	bool unlock = false;
 	if(raster->pixels == nil){
@@ -376,17 +360,47 @@ rasterFromImage(Raster *raster, Image *image)
 
 	// minigl.library uses a top-left texture origin (unlike desktop OpenGL), so
 	// the image is copied top-down with no flip.
+	//
+	// For the format pairs whose conv() is a plain byte copy the per-pixel
+	// function-pointer call is pure overhead: RGBA8888->RGBA8888 and
+	// RGB888->RGB888 become one memcpy per row, opaque 32-bit -> C888 is a
+	// 3-byte pack (no alpha byte written) and RGB888 -> RGBA8888 adds 0xFF.
+	// Everything else (16-bit sources) keeps the generic conv loop.
 	uint8 *pixels = raster->pixels;
 	assert(pixels);
-	for(int y = 0; y < image->height; y++){
-		uint8 *imgrow = image->pixels + y*image->stride;
-		uint8 *rasrow = pixels;
-		for(int x = 0; x < image->width; x++){
-			conv(rasrow, imgrow);
-			imgrow += image->bpp;
-			rasrow += ras->bpp;
+	if(image->bpp == ras->bpp &&
+	   (conv == conv_RGBA8888_from_RGBA8888 || conv == conv_RGB888_from_RGB888)){
+		for(int y = 0; y < image->height; y++){
+			uint8 *src = image->pixels + y*image->stride;
+			if(image->bpp == 4)
+				miniCopyRGBA8888Row(pixels, src, image->width);
+			else
+				miniCopyRGB888Row(pixels, src, image->width);
+			pixels += raster->stride;
 		}
-		pixels += raster->stride;
+	}else if(conv == conv_RGB888_from_RGB888 && image->bpp == 4 && ras->bpp == 3){
+		for(int y = 0; y < image->height; y++){
+			miniPackRGB888fromRGBA8888Row(pixels,
+				image->pixels + y*image->stride, image->width);
+			pixels += raster->stride;
+		}
+	}else if(conv == conv_RGBA8888_from_RGB888 && image->bpp == 3 && ras->bpp == 4){
+		for(int y = 0; y < image->height; y++){
+			miniExpandRGBA8888fromRGB888Row(pixels,
+				image->pixels + y*image->stride, image->width);
+			pixels += raster->stride;
+		}
+	}else{
+		for(int y = 0; y < image->height; y++){
+			uint8 *imgrow = image->pixels + y*image->stride;
+			uint8 *rasrow = pixels;
+			for(int x = 0; x < image->width; x++){
+				conv(rasrow, imgrow);
+				imgrow += image->bpp;
+				rasrow += ras->bpp;
+			}
+			pixels += raster->stride;
+		}
 	}
 	if(unlock)
 		raster->unlock(0);
@@ -652,6 +666,47 @@ readNativeTexture(Stream *stream)
 			tex->destroy();
 			return nil;
 		}
+	}
+
+	// Fused DXT1/DXT3 path (99.9% of the stock assets): pick C888/C8888 from
+	// the block alpha probe, decode straight into the raster staging buffer and
+	// skip the 32-bit Image, the two alpha scans and rasterFromImage entirely.
+	// Oversized textures keep the legacy Image + downscaleToFit path; comp 2/4
+	// (premultiplied) and DXT5 also stay on the legacy path.
+	if((compression == 1 || compression == 3) &&
+	   (miniCaps.maxTextureSize <= 0 ||
+	    (width <= miniCaps.maxTextureSize && height <= miniCaps.maxTextureSize))){
+		int any, smooth;
+		miniDXTAlphaFlags(compression, data, width, height, &any, &smooth);
+		int d = any ? 32 : 24;
+		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE;
+		raster = Raster::create(width, height, d, f);
+		if(raster != nil){
+			MiniRaster *ras = GETMINIRASTEREXT(raster);
+			ras->hasAlpha = any;
+			ras->hasSmoothAlpha = smooth;
+			uint8 *pixels = raster->lock(0,
+				Raster::LOCKWRITE|Raster::LOCKNOFETCH);
+			if(pixels != nil){
+				if(compression == 1)
+					miniDecompressDXT1To(pixels, raster->stride, d/8,
+					                     width, height, data);
+				else
+					miniDecompressDXT3To(pixels, raster->stride, d/8,
+					                     width, height, data);
+				raster->unlock(0);
+			}else{
+				raster->destroy();
+				raster = nil;
+			}
+		}
+		rwFree(data);
+		if(raster == nil){
+			tex->destroy();
+			return nil;
+		}
+		tex->raster = raster;
+		return tex;
 	}
 
 	// Decode the base level into a 32-bit RGBA Image. The shared
