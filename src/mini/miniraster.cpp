@@ -254,17 +254,25 @@ imageFindRasterFormat(Image *img, int32 type,
 	int32 *pWidth, int32 *pHeight, int32 *pDepth, int32 *pFormat)
 {
 	int32 width, height, depth, format;
+	int imgHasAlpha, imgHasSmooth;
 
 	width = img->width;
 	height = img->height;
 	depth = img->depth;
+
+	// Same implementation rasterFromImage() uses for ras->hasAlpha, so the
+	// raster format and the blending flags can never disagree about alpha.
+	miniImageAlphaFlags(img->pixels, img->width, img->height, img->bpp,
+	                    img->stride, img->depth, img->palette,
+	                    &imgHasAlpha, &imgHasSmooth);
+	(void)imgHasSmooth;
 
 	if(depth <= 8)
 		depth = 32;
 
 	switch(depth){
 	case 32:
-		if(img->hasAlpha())
+		if(imgHasAlpha)
 			format = Raster::C8888;
 		else{
 			format = Raster::C888;
