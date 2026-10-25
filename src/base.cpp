@@ -996,6 +996,18 @@ StreamMemory::eof(void)
 	return this->position == S_EOF;
 }
 
+uint8*
+StreamMemory::getData(uint32 size)
+{
+	if(this->position == S_EOF || this->position > this->length)
+		return nil;
+	// `size <= length - position` rather than `position + size <= length`:
+	// the latter wraps for a malformed chunk size.
+	if(size > this->length - this->position)
+		return nil;
+	return &this->data[this->position];
+}
+
 StreamMemory*
 StreamMemory::open(uint8 *data, uint32 length, uint32 capacity)
 {

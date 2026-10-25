@@ -476,6 +476,10 @@ public:
 	virtual void seek(int32 offset, int32 whence = 1) = 0;
 	virtual uint32 tell(void) = 0;
 	virtual bool eof(void) = 0;
+	// Optional zero-copy access to the next `size` bytes. Returns nil when the
+	// stream cannot expose them (file streams, short buffer). The pointer is
+	// valid until the next stream operation and does not advance the position.
+	virtual uint8 *getData(uint32 size) { (void)size; return nil; }
 	uint32  write32(const void *data, uint32 length);
 	uint32  write16(const void *data, uint32 length);
 	uint32  read32(void *data, uint32 length);
@@ -510,6 +514,7 @@ public:
 	void seek(int32 offset, int32 whence = 1);
 	uint32 tell(void);
 	bool eof(void);
+	uint8 *getData(uint32 size);
 	StreamMemory *open(uint8 *data, uint32 length, uint32 capacity = 0);
 	uint32 getLength(void);
 

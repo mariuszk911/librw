@@ -627,17 +627,27 @@ readNativeTexture(Stream *stream)
 		stream->read8(palette, 4*pallength);
 
 	// Read the base level only; skip the mip chain (mipmapping is off).
+	// Memory streams expose the base level in place (StreamMemory::getData), so
+	// the whole texture does not have to be copied into a temporary first; the
+	// decoders below consume it synchronously, before the stream moves on.
 	data = nil;
+	uint8 *zeroCopy = nil;
 	for(i = 0; i < numLevels; i++){
 		uint32 size = stream->readU32();
 		if(i == 0){
 			baseSize = size;
-			data = rwNewT(uint8, size ? size : 1, MEMDUR_EVENT);
-			if(data == nil){
-				tex->destroy();
-				return nil;
+			zeroCopy = stream->getData(size);
+			if(zeroCopy != nil){
+				data = zeroCopy;
+				stream->seek(size);
+			}else{
+				data = rwNewT(uint8, size ? size : 1, MEMDUR_EVENT);
+				if(data == nil){
+					tex->destroy();
+					return nil;
+				}
+				stream->read8(data, size);
 			}
-			stream->read8(data, size);
 		}else
 			stream->seek(size);
 	}
@@ -708,7 +718,8 @@ readNativeTexture(Stream *stream)
 				raster = nil;
 			}
 		}
-		rwFree(data);
+		if(data != zeroCopy)
+			rwFree(data);
 		if(raster == nil){
 			tex->destroy();
 			return nil;
@@ -769,7 +780,8 @@ readNativeTexture(Stream *stream)
 			}
 		}
 	}
-	rwFree(data);
+	if(data != zeroCopy)
+		rwFree(data);
 
 	if(img == nil){
 		tex->destroy();
