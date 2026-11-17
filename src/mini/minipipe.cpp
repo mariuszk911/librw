@@ -252,6 +252,16 @@ meshRangeIndexCount(Mesh *mesh, bool convert)
 // submission (GL_TRIANGLES only, and only with client arrays). Direct-fetch
 // geometry skips the locked windows, so expanding it would only triple the
 // index count for nothing.
+// Very large geometries (> RwMiniOptions::lockWinMaxVerts vertices) skip the
+// locked-window path and keep their strips. Pure function of the vertex count so
+// instancing (meshRangesConvert) and draw time always agree.
+static inline bool
+geoUnwindowed(uint32 numVerts)
+{
+	int x = rwminiGetOptions()->lockWinMaxVerts;
+	return x > 0 && numVerts > (uint32)x;
+}
+
 static bool
 meshRangesConvert(Geometry *geo)
 {
@@ -263,6 +273,8 @@ meshRangesConvert(Geometry *geo)
 		return 0;
 	if(rwminiGetOptions()->directFetch && Skin::get(geo) == nil &&
 	   geo->morphTargets[0].vertices != nil)
+		return 0;
+	if(geoUnwindowed((uint32)geo->numVertices))
 		return 0;
 	return 1;
 }
@@ -1249,7 +1261,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// skipped for LE too: MiniGL refuses glLockArrays while the transform
 		// pipeline is disabled (GL_INVALID_OPERATION), which would also make the
 		// paired glUnlockArrays error on a range that was never locked.
-		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays && !useLe;
+		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays && !useLe &&
+		              !geoUnwindowed(header->totalNumVertex);
 		int doLock = !lockWin && rwminiGetOptions()->lockArrays && !useLe;
 		if(doLock)
 			glLockArrays(0, (GLsizei)header->totalNumVertex);
@@ -1527,7 +1540,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			// engages for skinned geometry too; it locks internally, so the
 			// whole-geometry lock is skipped then and both are gated on the same
 			// lockArrays master switch.
-			int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays;
+			int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays &&
+			              !geoUnwindowed(header->totalNumVertex);
 			if(!lockWin && rwminiGetOptions()->lockArrays)
 				glLockArrays(0, (GLsizei)(doSkin ? bound : header->totalNumVertex));
 
@@ -1803,7 +1817,8 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	// the lockArrays master switch.
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header) &&
 	                 matfxEnsureScratch(header->totalNumVertex);
-	int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays;
+	int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays &&
+	              !geoUnwindowed(header->totalNumVertex);
 	// The env pass supplies its own UV scratch and reads positions from the
 	// native interleaved buffer, so it is never a direct-fetch draw.
 	miniSetDirectArrays(0);

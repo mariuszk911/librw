@@ -71,6 +71,12 @@ typedef struct RwMiniOptions {
 	 * geometry has such a buffer; every other client-array path must switch
 	 * the shared GL state back off. Needs minigl.library 30.x. */
 	int directFetch;
+	/* Geometries with MORE than this many vertices skip the locked-window path and
+	 * the strip->list expansion: their strips are drawn plain. The windows pay off
+	 * for ordinary geometry (small ones measured slower without them) but very
+	 * large meshes draw faster without them (benchmark: Little Havana -22%).
+	 * 0 = off (every geometry uses windows). */
+	int lockWinMaxVerts;
 } RwMiniOptions;
 
 /* Install the host's options (copied). Pass nil to restore the defaults. Must

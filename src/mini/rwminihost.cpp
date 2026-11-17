@@ -91,6 +91,7 @@ static const RwMiniOptions miniOptionDefaults = {
 	1,	/* matfx */
 	0,	/* windowed */
 	0,	/* directFetch */
+	2500,	/* lockWinMaxVerts */
 };
 
 static RwMiniOptions miniOptions = miniOptionDefaults;
