@@ -506,40 +506,41 @@ readNativeTexture(Stream *stream)
 	int32 maxTex = (int32)ogles2RenderStats.last.maxTextureSize;
 	if(maxTex <= 0) maxTex = 1024;
 
-	// Phase 2: hardware opaque DXT1 upload when enabled.
+	// Hardware S3TC/DXT1 upload (opaque + RGBA DXT1) when enabled; DXT3 stays
+	// on the fused CPU RGBA8 path because V3D/ogles2 corrupts DXT3 alpha.
 	if(compression == 1 && rwogles2GetOptions()->hwDxt1 &&
 	   width <= maxTex && height <= maxTex){
 		int any, smooth;
 		miniDXTAlphaFlags(1, data, width, height, &any, &smooth);
-		if(!any){
-			Raster *raster = Raster::create(width, height, 24,
-			                                Raster::C888 | Raster::TEXTURE | Raster::DONTALLOCATE);
-			if(raster != nil){
-				Ogles2Raster *ras = GETOGLES2RASTEREXT(raster);
-				ras->format = GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
-				ras->bpp = 0;
-				ras->isCompressed = 1;
-				ras->hasAlpha = 0;
-				ras->hasSmoothAlpha = 0;
-				ras->numLevels = 1;
-				glGenTextures(1, &ras->texid);
-				setActiveTexUnit(0);
-				glBindTexture(GL_TEXTURE_2D, ras->texid);
-				appliedTexId[0] = ras->texid;
-				glCompressedTexImage2D(GL_TEXTURE_2D, 0,
-				                       GL_COMPRESSED_RGB_S3TC_DXT1_EXT,
-				                       width, height, 0,
-				                       (GLsizei)need, data);
-				ras->hasStorage = 1;
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-				restoreTextureBinding(0);
-				if(zeroCopy == nil) rwFree(data);
-				tex->raster = raster;
-				return tex;
-			}
+		GLenum glfmt = any ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
+		int d = any ? 32 : 24;
+		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE | Raster::DONTALLOCATE;
+		Raster *raster = Raster::create(width, height, d, f);
+		if(raster != nil){
+			Ogles2Raster *ras = GETOGLES2RASTEREXT(raster);
+			ras->format = glfmt;
+			ras->bpp = 0;
+			ras->isCompressed = 1;
+			ras->hasAlpha = any;
+			ras->hasSmoothAlpha = smooth;
+			ras->numLevels = 1;
+			glGenTextures(1, &ras->texid);
+			setActiveTexUnit(0);
+			glBindTexture(GL_TEXTURE_2D, ras->texid);
+			appliedTexId[0] = ras->texid;
+			glCompressedTexImage2D(GL_TEXTURE_2D, 0,
+			                       glfmt,
+			                       width, height, 0,
+			                       (GLsizei)need, data);
+			ras->hasStorage = 1;
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+			restoreTextureBinding(0);
+			if(zeroCopy == nil) rwFree(data);
+			tex->raster = raster;
+			return tex;
 		}
 	}
 

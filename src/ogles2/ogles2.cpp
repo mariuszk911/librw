@@ -91,6 +91,7 @@ float32 camFogEnd = 100.0f;
 int32   presentWidth = 640;
 int32   presentHeight = 480;
 uint32  whiteTex = 0;
+uint32  frameSerial = 1;
 
 RenderStateCache rsCache;
 
@@ -631,6 +632,7 @@ showRaster(Raster *raster, uint32 flags)
 		memset(&ogles2RenderStats.cur, 0, sizeof(ogles2RenderStats.cur));
 		ogles2RenderStats.cur.maxTextureSize = maxTex;
 	}
+	frameSerial++;
 	aglSwapBuffers();
 }
 

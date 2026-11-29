@@ -84,6 +84,10 @@ struct LightInfo
 	int   numDir;
 };
 
+static uint32 g_ambFrameSerial = 0;
+static World *g_ambWorld = nil;
+static float g_ambCached[3] = { 0.0f, 0.0f, 0.0f };
+
 static void
 gatherLights(Atomic *atomic, bool needDirs, LightInfo *out)
 {
@@ -98,6 +102,13 @@ gatherLights(Atomic *atomic, bool needDirs, LightInfo *out)
 	if(w == nil)
 		return;
 
+	if(!needDirs && g_ambFrameSerial == frameSerial && g_ambWorld == w){
+		out->amb[0] = g_ambCached[0];
+		out->amb[1] = g_ambCached[1];
+		out->amb[2] = g_ambCached[2];
+		return;
+	}
+
 	WorldLights lightData;
 	Light *directionals[8];
 	lightData.directionals = needDirs ? directionals : nil;
@@ -110,7 +121,16 @@ gatherLights(Atomic *atomic, bool needDirs, LightInfo *out)
 	out->amb[1] = lightData.ambient.green;
 	out->amb[2] = lightData.ambient.blue;
 
-	if(!needDirs || lightData.numDirectionals <= 0)
+	if(!needDirs){
+		g_ambFrameSerial = frameSerial;
+		g_ambWorld = w;
+		g_ambCached[0] = out->amb[0];
+		g_ambCached[1] = out->amb[1];
+		g_ambCached[2] = out->amb[2];
+		return;
+	}
+
+	if(lightData.numDirectionals <= 0)
 		return;
 
 	int n = lightData.numDirectionals;

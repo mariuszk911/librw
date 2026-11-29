@@ -175,6 +175,7 @@ extern float32 camFogEnd;
 extern int32   presentWidth;
 extern int32   presentHeight;
 extern uint32  whiteTex;
+extern uint32  frameSerial;
 
 void im2dFlush(void);
 
