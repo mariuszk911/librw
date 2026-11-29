@@ -142,6 +142,14 @@ enum AttribIndices
 #define MINI_LE_STRIDE	20
 #define MINI_LE_TEXOFF	12
 
+struct LockWindow
+{
+	uint32 idxOffset;	// index offset relative to the mesh's index range
+	uint32 numIndex;	// number of indices (multiple of 3)
+	uint16 firstVert;	// glLockArrays first
+	uint16 numVerts;	// glLockArrays count (0 => unlocked fallback)
+};
+
 struct InstanceData
 {
 	uint32    numIndex;
@@ -150,6 +158,8 @@ struct InstanceData
 	Material *material;
 	bool32    vertexAlpha;
 	uint32    offset;	// byte offset into indexBuffer
+	uint32    winStart;	// first entry in header->lockWindows
+	uint32    winCount;	// number of precomputed LockWindow entries
 };
 
 struct InstanceDataHeader : rw::InstanceDataHeader
@@ -190,6 +200,10 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 	uint32      litSerial;
 
 	InstanceData *inst;
+	// Precomputed <=1024-vertex locked-window descriptors for GL_TRIANGLES
+	// meshes, built once at instancing so draw time never scans or copies
+	// indices on the 68k CPU.
+	LockWindow *lockWindows;
 	// Linear-format copy of positions and UV0 for minigl.library 30.x direct
 	// fetch: three big-endian words per position, then two per texcoord, so
 	// the library can read 20 bytes per vertex instead of the native
@@ -246,6 +260,12 @@ void miniRetireDeferredFrees(void);
 void miniSetDirectArrays(int on);
 // Forget the cached direct-fetch state (new context, unknown default).
 void miniResetDirectArrays(void);
+// Cached glEnableClientState/glDisableClientState for vertex/color/texcoord
+// arrays, avoiding 6 redundant GL calls per atomic and Im2D/Im3D draw.
+void miniSetClientArrays(int pos, int col, int tex);
+void miniResetClientArrays(void);
+// Cached glMatrixMode so consecutive 3D atomics skip redundant mode switches.
+void miniSetMatrixMode(uint32 mode);
 
 // Cached fixed-function state. The renderCBs toggle per-material alpha blending
 // thousands of times a frame, and the engine sets blend/cull far more often than

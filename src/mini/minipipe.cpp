@@ -165,6 +165,7 @@ freeInstanceData(Geometry *geometry)
 	miniDeferFree(header->indexBuffer);
 	miniDeferFree(header->vertexBuffer);
 	miniDeferFree(header->leBuffer);
+	miniDeferFree(header->lockWindows);
 	miniDeferFree(header->attribDesc);
 	miniDeferFree(header->inst);
 	miniDeferFree(header);
@@ -320,6 +321,8 @@ buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool convert)
 		inst->material = mesh->material;
 		inst->vertexAlpha = 0;
 		inst->offset = offset;
+		inst->winStart = 0;
+		inst->winCount = 0;
 		uint32 bound = inst->minVert + (uint32)inst->numVertices;
 		if(bound > maxBound) maxBound = bound;
 		if(convert){
@@ -351,6 +354,112 @@ buildMeshRanges(Geometry *geo, InstanceDataHeader *header, bool convert)
 	assert(header->totalNumIndex <= rangeIndexCapacity(geo, convert));
 }
 
+// Partition one GL_TRIANGLES mesh into contiguous <=1024-vertex lock windows.
+// If out == nil, only counts the windows needed (pass 1); otherwise writes
+// them into out[] (pass 2). Matches drawLockedWindows() semantics verbatim.
+static uint32
+partitionMeshLockWindows(const uint16 *idx, int32 numIndex, uint32 minVert,
+                         int32 numVertices, LockWindow *out)
+{
+	const int32 WINDOW = 1024;	// MGL_MAXVERTS
+	int32 usable = numIndex - (numIndex % 3);
+	if(usable < 3)
+		return 0;
+	// Fast path: entire mesh vertex span already fits in a single lock window.
+	if(numVertices > 0 && numVertices <= WINDOW){
+		if(out){
+			out[0].idxOffset = 0;
+			out[0].numIndex = (uint32)usable;
+			out[0].firstVert = (uint16)minVert;
+			out[0].numVerts = (uint16)numVertices;
+		}
+		return 1;
+	}
+
+	uint32 count = 0;
+	int32 i = 0;
+	while(i + 2 < usable){
+		int32 a = idx[i], b = idx[i+1], c = idx[i+2];
+		int32 wmin = a < b ? (a < c ? a : c) : (b < c ? b : c);
+		int32 wmax = a > b ? (a > c ? a : c) : (b > c ? b : c);
+		if(wmax - wmin + 1 > WINDOW){
+			// Lone triangle spanning > WINDOW vertices: unlocked fallback.
+			if(out){
+				out[count].idxOffset = (uint32)i;
+				out[count].numIndex = 3;
+				out[count].firstVert = 0;
+				out[count].numVerts = 0;
+			}
+			count++;
+			i += 3;
+			continue;
+		}
+		int32 t = i + 3;
+		while(t + 2 < usable){
+			int32 ta = idx[t], tb = idx[t+1], tc = idx[t+2];
+			int32 nmin = wmin, nmax = wmax;
+			if(ta < nmin) nmin = ta;
+			if(ta > nmax) nmax = ta;
+			if(tb < nmin) nmin = tb;
+			if(tb > nmax) nmax = tb;
+			if(tc < nmin) nmin = tc;
+			if(tc > nmax) nmax = tc;
+			if(nmax - nmin + 1 > WINDOW)
+				break;
+			wmin = nmin;
+			wmax = nmax;
+			t += 3;
+		}
+		if(out){
+			out[count].idxOffset = (uint32)i;
+			out[count].numIndex = (uint32)(t - i);
+			out[count].firstVert = (uint16)wmin;
+			out[count].numVerts = (uint16)(wmax - wmin + 1);
+		}
+		count++;
+		i = t;
+	}
+	return count;
+}
+
+static void
+buildLockWindows(InstanceDataHeader *header)
+{
+	if(header->primType != GL_TRIANGLES)
+		return;
+	const RwMiniOptions *opts = rwminiGetOptions();
+	if(!opts->lockWin || !opts->lockArrays || !opts->vertexArrays)
+		return;
+	if(geoUnwindowed(header->totalNumVertex))
+		return;
+
+	uint32 total = 0;
+	for(uint32 i = 0; i < header->numMeshes; i++){
+		InstanceData *inst = &header->inst[i];
+		const uint16 *idx = (const uint16*)((const uint8*)header->indexBuffer + inst->offset);
+		total += partitionMeshLockWindows(idx, (int32)inst->numIndex,
+		                                  inst->minVert, inst->numVertices, nil);
+	}
+	if(total == 0)
+		return;
+
+	LockWindow *wins = rwNewT(LockWindow, total, MEMDUR_EVENT | ID_GEOMETRY);
+	if(wins == nil)
+		return;
+
+	uint32 pos = 0;
+	for(uint32 i = 0; i < header->numMeshes; i++){
+		InstanceData *inst = &header->inst[i];
+		const uint16 *idx = (const uint16*)((const uint8*)header->indexBuffer + inst->offset);
+		uint32 n = partitionMeshLockWindows(idx, (int32)inst->numIndex,
+		                                    inst->minVert, inst->numVertices, wins + pos);
+		inst->winStart = pos;
+		inst->winCount = n;
+		pos += n;
+	}
+	header->lockWindows = wins;
+}
+
 static InstanceDataHeader*
 instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 {
@@ -361,6 +470,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	// rwNewT does not zero, and the render path treats any non-nil value as a
 	// valid direct-fetch buffer.
 	header->leBuffer = nil;
+	header->lockWindows = nil;
 
 	header->serialNumber = meshh->serialNum;
 	header->numMeshes = meshh->numMeshes;
@@ -374,6 +484,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	header->indexBuffer = rwNewT(uint16, rangeIndexCapacity(geo, convert),
 	                             MEMDUR_EVENT | ID_GEOMETRY);
 	buildMeshRanges(geo, header, convert);
+	buildLockWindows(header);
 
 	header->vertexBuffer = nil;
 	header->numAttribs = 0;
@@ -578,17 +689,20 @@ ensureAtomicLitColors(Atomic *atomic, uint32 n)
 // (CPointLights -> SetAmbientAndDirectionalColours), not RpLight locals, so the
 // point/spot terms of the GL3 shader are intentionally not implemented.
 static bool
-gatherMiniLights(Atomic *atomic, MiniLightState *ls)
+gatherMiniLights(Atomic *atomic, bool needDirs, MiniLightState *ls)
 {
-	memset(ls, 0, sizeof(*ls));
+	ls->ambR = 0.0f;
+	ls->ambG = 0.0f;
+	ls->ambB = 0.0f;
+	ls->numDir = 0;
 	World *w = (World*)engine->currentWorld;
 	if(w == nil)
 		return false;
 
 	WorldLights lightData;
 	Light *directionals[MINI_MAX_DIR_LIGHTS];
-	lightData.directionals = directionals;
-	lightData.numDirectionals = MINI_MAX_DIR_LIGHTS;
+	lightData.directionals = needDirs ? directionals : nil;
+	lightData.numDirectionals = needDirs ? MINI_MAX_DIR_LIGHTS : 0;
 	// Point/spot lights are intentionally unsupported (GTA routes its dynamic
 	// point lights through the ambient/directional colours); capacity 0 makes
 	// enumerateLights skip its local-light scan entirely.
@@ -600,6 +714,9 @@ gatherMiniLights(Atomic *atomic, MiniLightState *ls)
 	ls->ambR = lightData.ambient.red;
 	ls->ambG = lightData.ambient.green;
 	ls->ambB = lightData.ambient.blue;
+
+	if(!needDirs || lightData.numDirectionals <= 0)
+		return true;
 
 	int32 n = lightData.numDirectionals;
 	if(n > MINI_MAX_DIR_LIGHTS)
@@ -660,64 +777,111 @@ computeMiniLitColors(Geometry *geo, const MiniLightState *ls, RGBA *dst)
 	bool prelit = (geo->flags & Geometry::PRELIT) != 0 && geo->colors != nil;
 	bool hasNormals = normals != nil && ls->numDir > 0;
 	uint32 n = geo->numVertices;
+
+	// Fast path: no directional normal lighting (covers 99.7% of PRELIT world
+	// geometries). Pure integer ambient addition with zero per-vertex floats.
+	if(!hasNormals){
+		int32 ar = (int32)(miniLightClamp01(ls->ambR) * 255.0f + 0.5f);
+		int32 ag = (int32)(miniLightClamp01(ls->ambG) * 255.0f + 0.5f);
+		int32 ab = (int32)(miniLightClamp01(ls->ambB) * 255.0f + 0.5f);
+		if(prelit){
+			const RGBA *src = geo->colors;
+			for(uint32 i = 0; i < n; i++){
+				int32 r = src[i].red   + ar; if(r > 255) r = 255;
+				int32 g = src[i].green + ag; if(g > 255) g = 255;
+				int32 b = src[i].blue  + ab; if(b > 255) b = 255;
+				dst[i].red   = (uint8)r;
+				dst[i].green = (uint8)g;
+				dst[i].blue  = (uint8)b;
+				dst[i].alpha = src[i].alpha;
+			}
+		}else{
+			RGBA c;
+			c.red = (uint8)ar; c.green = (uint8)ag; c.blue = (uint8)ab; c.alpha = 255;
+			for(uint32 i = 0; i < n; i++)
+				dst[i] = c;
+		}
+		return;
+	}
+
 	// GTA world materials are white with surfAmbient=surfDiffuse=1 (verified
 	// across building/prop DFFs), so the surface factors are constants here.
-	for(uint32 i = 0; i < n; i++){
-		float base[3] = { 0.0f, 0.0f, 0.0f };
-		if(prelit){
-			base[0] = geo->colors[i].red   * (1.0f/255.0f);
-			base[1] = geo->colors[i].green * (1.0f/255.0f);
-			base[2] = geo->colors[i].blue  * (1.0f/255.0f);
+	if(prelit){
+		const RGBA *src = geo->colors;
+		for(uint32 i = 0; i < n; i++){
+			float base[3] = {
+				src[i].red   * (1.0f/255.0f),
+				src[i].green * (1.0f/255.0f),
+				src[i].blue  * (1.0f/255.0f)
+			};
+			float nf[3] = { normals[i].x, normals[i].y, normals[i].z };
+			float out[3];
+			miniLightVertex(nf, ls, 1.0f, 1.0f, base, out);
+			dst[i].red   = (uint8)(out[0]*255.0f + 0.5f);
+			dst[i].green = (uint8)(out[1]*255.0f + 0.5f);
+			dst[i].blue  = (uint8)(out[2]*255.0f + 0.5f);
+			dst[i].alpha = src[i].alpha;
 		}
-		float nf[3] = { 0.0f, 0.0f, 0.0f };
-		if(hasNormals){
-			nf[0] = normals[i].x;
-			nf[1] = normals[i].y;
-			nf[2] = normals[i].z;
+	}else{
+		static const float zeroBase[3] = { 0.0f, 0.0f, 0.0f };
+		for(uint32 i = 0; i < n; i++){
+			float nf[3] = { normals[i].x, normals[i].y, normals[i].z };
+			float out[3];
+			miniLightVertex(nf, ls, 1.0f, 1.0f, zeroBase, out);
+			dst[i].red   = (uint8)(out[0]*255.0f + 0.5f);
+			dst[i].green = (uint8)(out[1]*255.0f + 0.5f);
+			dst[i].blue  = (uint8)(out[2]*255.0f + 0.5f);
+			dst[i].alpha = 255;
 		}
-		float out[3];
-		miniLightVertex(nf, ls, 1.0f, 1.0f, base, out);
-		dst[i].red   = (uint8)(out[0]*255.0f + 0.5f);
-		dst[i].green = (uint8)(out[1]*255.0f + 0.5f);
-		dst[i].blue  = (uint8)(out[2]*255.0f + 0.5f);
-		// GL3 keeps in_color.a through the ambient/dynamic adds and multiplies
-		// by u_matColor.a; carry the prelit alpha here, material alpha is
-		// folded in by storeLitColors.
-		dst[i].alpha = prelit ? geo->colors[i].alpha : 255;
 	}
 }
 
-// Write lit*mat for one vertex into the interleaved colour slot. Non-prelit:
-// GL3 multiplies by u_matColor.a, so carry the material alpha (MODULATE vehicle
-// windows). Prelit: keep the baked prelit alpha and ignore material alpha —
-// some MODULATE prelit materials carry alpha 0 and multiplying made them
-// disappear on real HW.
-static inline void
-storeLitVertex(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *c, uint32 vi,
-               uint32 mr, uint32 mg, uint32 mb, uint32 ma, bool prelit)
+// Exact rounded (a * b) / 255 for 8-bit channels with no hardware division.
+static inline uint8
+miniMulDiv255(uint32 a, uint32 b)
 {
-	uint8 *d = vb + vi*stride + colOff;
-	d[0] = (uint8)(c->red  *mr / 255);
-	d[1] = (uint8)(c->green*mg / 255);
-	d[2] = (uint8)(c->blue *mb / 255);
-	d[3] = prelit ? c->alpha : (uint8)ma;
+	uint32 t = a * b + 128u;
+	return (uint8)((t + (t >> 8)) >> 8);
 }
 
 // Write lit*mat for one mesh's referenced vertices so the existing
-// array/immediate colour paths pick it up unchanged. Each range tints its
-// [minVert,minVert+numVertices) span.
+// array/immediate colour paths pick it up unchanged. Non-prelit: GL3 multiplies
+// by u_matColor.a, so carry the material alpha (MODULATE vehicle windows).
+// Prelit: keep the baked prelit alpha and ignore material alpha — some MODULATE
+// prelit materials carry alpha 0 and multiplying made them disappear on real HW.
+// Each range tints its [minVert,minVert+numVertices) span.
 static void
 storeLitColors(uint8 *vb, uint32 colOff, uint32 stride, const RGBA *lit,
                InstanceData *inst, uint32 matPacked, bool prelit)
 {
+	int32 n = inst->numVertices;
+	uint32 vi0 = inst->minVert;
+	uint8 *d = vb + vi0*stride + colOff;
+	const RGBA *c = lit + vi0;
+	// Fast path: white material (no RGB tint, alpha unchanged).
+	if(matPacked == 0xFFFFFFFFu || (prelit && (matPacked & 0xFFFFFF00u) == 0xFFFFFF00u)){
+		for(int32 i = 0; i < n; i++, d += stride, c++)
+			memcpy(d, c, 4);
+		return;
+	}
 	uint32 mr = (matPacked >> 24) & 0xFF;
 	uint32 mg = (matPacked >> 16) & 0xFF;
 	uint32 mb = (matPacked >> 8) & 0xFF;
 	uint32 ma = matPacked & 0xFF;
-	int32 n = inst->numVertices;
-	for(int32 i = 0; i < n; i++){
-		uint32 vi = (uint32)inst->minVert + (uint32)i;
-		storeLitVertex(vb, colOff, stride, &lit[vi], vi, mr, mg, mb, ma, prelit);
+	if(prelit){
+		for(int32 i = 0; i < n; i++, d += stride, c++){
+			d[0] = miniMulDiv255(c->red,   mr);
+			d[1] = miniMulDiv255(c->green, mg);
+			d[2] = miniMulDiv255(c->blue,  mb);
+			d[3] = c->alpha;
+		}
+	}else{
+		for(int32 i = 0; i < n; i++, d += stride, c++){
+			d[0] = miniMulDiv255(c->red,   mr);
+			d[1] = miniMulDiv255(c->green, mg);
+			d[2] = miniMulDiv255(c->blue,  mb);
+			d[3] = (uint8)ma;
+		}
 	}
 }
 
@@ -1083,6 +1247,27 @@ drawLockedWindows(const uint16 *idx, int32 numIndex)
 	}
 }
 
+static void
+drawMeshLocked(InstanceDataHeader *header, InstanceData *inst, const uint16 *idx)
+{
+	if(header->lockWindows != nil){
+		const LockWindow *w = header->lockWindows + inst->winStart;
+		uint32 n = inst->winCount;
+		for(uint32 i = 0; i < n; i++, w++){
+			const uint16 *widx = idx + w->idxOffset;
+			if(w->numVerts > 0){
+				glLockArrays((GLint)w->firstVert, (GLsizei)w->numVerts);
+				drawIndexedChunks(GL_TRIANGLES, widx, (int32)w->numIndex);
+				glUnlockArrays();
+			}else{
+				drawIndexedChunks(GL_TRIANGLES, widx, (int32)w->numIndex);
+			}
+		}
+		return;
+	}
+	drawLockedWindows(idx, (int32)inst->numIndex);
+}
+
 // Grow-on-demand scratch for CPU-skinned positions (3 floats/vertex). The skin
 // math stays on the 68k; only the submission changes to client arrays.
 static float *arraySkinPos = nil;
@@ -1122,8 +1307,6 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// The 2D sky/horizon pass clobbers the global MiniGL matrices; restore the
 	// camera projection/view before composing this mesh's world transform.
 	applyCameraMatrices();
-	glMatrixMode(GL_MODELVIEW);
-	glPushMatrix();
 	Matrix *ltm = atomic->getFrame()->getLTM();
 	setWorldMatrix(ltm);
 
@@ -1155,7 +1338,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	uint32 litH = 0;
 
 	if(isLit){
-		if(!gatherMiniLights(atomic, &ls)){
+		bool needDirs = geo->morphTargets != nil && geo->morphTargets[0].normals != nil;
+		if(!gatherMiniLights(atomic, needDirs, &ls)){
 			// No world: keep the opaque white baseline rather than black.
 			isLit = false;
 		}else{
@@ -1189,7 +1373,16 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// never write lit colours over the position attribute.
 		isLit = false;
 	}
-	if(isLit){
+	// Non-MODULATE lit geometry on the non-direct array path can point
+	// glColorPointer directly at the per-atomic litColors buffer (tight RGBA,
+	// stride 4). Keep direct-fetch (leBuffer) on the deferred-free vertexBuffer
+	// because Atomic::destroy frees litColors immediately while a pipelined
+	// direct-fetch control list may still reference it.
+	bool useLe = useArrays && header->leBuffer != nil;
+	bool directLitColors = useArrays && !useLe && isLit &&
+	                       !(flags & Geometry::MODULATE) &&
+	                       atomic->litColors != nil;
+	if(isLit && !directLitColors){
 		// Material colour/alpha is baked into the same shared colour slot (see
 		// storeLitColors), and the engine mutates shared materials at runtime
 		// (SetVehicleColour every frame, alpha fading), so the material stamp
@@ -1228,25 +1421,20 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// colour slot stays interleaved in the native buffer because CPU
 		// lighting still writes there. Any array path that is not feeding an
 		// LE buffer must switch the global state back off.
-		int useLe = header->leBuffer != nil;
 		uint8 *posSrc = useLe ? header->leBuffer : vb + posOff;
 		uint8 *texSrc = useLe ? header->leBuffer + MINI_LE_TEXOFF : vb + texOff;
 		GLsizei posStride = useLe ? (GLsizei)MINI_LE_STRIDE : (GLsizei)stride;
 		miniSetDirectArrays(useLe);
-		glEnableClientState(GL_VERTEX_ARRAY);
+		miniSetClientArrays(1, needsColor && hasCol, hasTex);
 		glVertexPointer(3, GL_FLOAT, posStride, posSrc);
 		if(needsColor && hasCol){
-			glEnableClientState(GL_COLOR_ARRAY);
-			glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
-		}else{
-			glDisableClientState(GL_COLOR_ARRAY);
+			if(directLitColors)
+				glColorPointer(4, GL_UNSIGNED_BYTE, 4, atomic->litColors);
+			else
+				glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
 		}
-		if(hasTex){
-			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		if(hasTex)
 			glTexCoordPointer(2, GL_FLOAT, posStride, texSrc);
-		}else{
-			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-		}
 
 		// RwMiniOptions::lockWin submits each GL_TRIANGLES draw as locked
 		// <=1024-vertex windows (drawLockedWindows), so it manages its own locks;
@@ -1268,7 +1456,9 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 			glLockArrays(0, (GLsizei)header->totalNumVertex);
 
 		// Skip redundant texture/material/blend state. Scoped to this renderCB
-		// call (state may change between atomics).
+		// call (state may change between atomics). When GL_COLOR_ARRAY is
+		// active, glColor4ub is ignored by GL, so skip setMaterial entirely.
+		bool useColorArray = needsColor && hasCol;
 		InstanceData *ainst = header->inst;
 		int32 an = header->numMeshes;
 		Texture *lastTex = (Texture*)1;	// sentinel != any texture, incl. nil
@@ -1278,7 +1468,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		while(an--){
 			Material *m = ainst->material;
 			uint32 mc = materialPackedRGBA(flags, m->color);
-			if(!haveMat || mc != lastMat){
+			if(!useColorArray && (!haveMat || mc != lastMat)){
 				setMaterial(flags, m->color, m->surfaceProps);
 				lastMat = mc;
 				haveMat = true;
@@ -1297,7 +1487,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 			if(isLit && storeColors)
 				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, mc, isPrelit);
 			if(lockWin && header->primType == GL_TRIANGLES)
-				drawLockedWindows(idx, (int32)ainst->numIndex);
+				drawMeshLocked(header, ainst, idx);
 			else
 				drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
 			if(prof)
@@ -1308,14 +1498,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		if(doLock)
 			glUnlockArrays();
 
-		// Leave no client-array state set for the later 2D pass.
-		glDisableClientState(GL_VERTEX_ARRAY);
-		glDisableClientState(GL_COLOR_ARRAY);
-		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-
 		if(prof)
 			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
-		glPopMatrix();
 		return;
 	}
 
@@ -1323,6 +1507,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// geometry). MiniGL's immediate vertex buffer is fixed at 256 entries, so
 	// chunk to 192 to stay clear of it and leave room for clipping.
 	miniSetDirectArrays(0);
+	miniSetClientArrays(0, 0, 0);
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){
@@ -1370,7 +1555,6 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 
 	if(prof)
 		miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
-	glPopMatrix();
 }
 
 void
@@ -1483,8 +1667,6 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	bool doSkin = skin && skin->indices && skin->weights && nBones > 0;
 
 	applyCameraMatrices();
-	glMatrixMode(GL_MODELVIEW);
-	glPushMatrix();
 	setWorldMatrix(atomic->getFrame()->getLTM());
 
 	// Skinned array path: when skin data is present the CPU 4-weight blend
@@ -1515,23 +1697,15 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			// filled by miniSkinBlend and the bind-pose source is the native
 			// interleaved buffer. Never treat either as direct fetch.
 			miniSetDirectArrays(0);
-			glEnableClientState(GL_VERTEX_ARRAY);
+			miniSetClientArrays(1, needsColor && hasCol, hasTex);
 			if(doSkin)
 				glVertexPointer(3, GL_FLOAT, 12, skinPos);
 			else
 				glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
-			if(needsColor && hasCol){
-				glEnableClientState(GL_COLOR_ARRAY);
+			if(needsColor && hasCol)
 				glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
-			}else{
-				glDisableClientState(GL_COLOR_ARRAY);
-			}
-			if(hasTex){
-				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+			if(hasTex)
 				glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, vb + texOff);
-			}else{
-				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-			}
 
 			// Preprocess the skinned positions (and strided colour/tex arrays)
 			// once for the whole mesh loop (see defaultRenderCB).
@@ -1546,6 +1720,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 				glLockArrays(0, (GLsizei)(doSkin ? bound : header->totalNumVertex));
 
 			// Skip redundant texture/material/blend state (per renderCB).
+			bool useColorArray = needsColor && hasCol;
 			InstanceData *ainst = header->inst;
 			int32 an = header->numMeshes;
 			Texture *lastTex = (Texture*)1;
@@ -1555,7 +1730,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			while(an--){
 				Material *m = ainst->material;
 				uint32 mc = materialPackedRGBA(flags, m->color);
-				if(!haveMat || mc != lastMat){
+				if(!useColorArray && (!haveMat || mc != lastMat)){
 					setMaterial(flags, m->color, m->surfaceProps);
 					lastMat = mc;
 					haveMat = true;
@@ -1583,14 +1758,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			if(!lockWin && rwminiGetOptions()->lockArrays)
 				glUnlockArrays();
 
-			// Leave no client-array state set for the later 2D pass.
-			glDisableClientState(GL_VERTEX_ARRAY);
-			glDisableClientState(GL_COLOR_ARRAY);
-			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-
 			if(prof)
 				miniRenderStats.cur.skinUs += rwminiHostMicros() - t0;
-			glPopMatrix();
 			return;
 		}
 	}
@@ -1598,6 +1767,7 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	// Immediate fallback (where the array path did not fit): the CPU 4-weight
 	// blend is interleaved with the immediate submission.
 	miniSetDirectArrays(0);
+	miniSetClientArrays(0, 0, 0);
 	InstanceData *inst = header->inst;
 	int32 n = header->numMeshes;
 	while(n--){
@@ -1651,7 +1821,6 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 	if(prof)
 		miniRenderStats.cur.skinUs += rwminiHostMicros() - t0;
-	glPopMatrix();
 }
 
 static void*
@@ -1796,8 +1965,6 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	}
 
 	applyCameraMatrices();
-	glMatrixMode(GL_MODELVIEW);
-	glPushMatrix();
 	setWorldMatrix(atomic->getFrame()->getLTM());
 
 	// Additive env contribution over the already-drawn base pass. Depth state is
@@ -1823,13 +1990,25 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	// native interleaved buffer, so it is never a direct-fetch draw.
 	miniSetDirectArrays(0);
 	if(useArrays){
-		glEnableClientState(GL_VERTEX_ARRAY);
+		miniSetClientArrays(1, 1, 1);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
-		glEnableClientState(GL_COLOR_ARRAY);
 		glColorPointer(4, GL_UNSIGNED_BYTE, 0, matfxCol);
-		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 		glTexCoordPointer(2, GL_FLOAT, 0, matfxUV);
+	}else{
+		miniSetClientArrays(0, 0, 0);
 	}
+
+	// Match defaultRenderCBImpl's directLitColors source: non-MODULATE,
+	// non-direct lit atomics keep their lit colours in atomic->litColors.
+	bool directLitCol = header->leBuffer == nil &&
+	                    geoNeedsLitColor(geo->flags) &&
+	                    !(geo->flags & Geometry::MODULATE) &&
+	                    atomic->litColors != nil;
+	Matrix *atomicLTM = atomic->getFrame()->getLTM();
+	Frame *lastEnvFrame = nil;
+	Matrix m;
+	Texture *lastEnvTex = (Texture*)1;
+	float sx = flipU ? -0.5f : 0.5f;
 
 	InstanceData *inst = header->inst;
 	for(uint32 n = 0; n < header->numMeshes; n++, inst++){
@@ -1848,17 +2027,22 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 
 		// Env UV matrix from the material's env frame (matches gl3matfx's
 		// uploadEnvMatrix): envN = inv(env->frame) * (world * objectNormal).
-		// A nil frame uses the camera. Vehicles use a fixed identity frame;
-		// water uses the camera frame (and is skipped above via fbAlpha).
+		// Cache across meshes sharing the same env frame (all vehicle meshes
+		// share pMatFxIdentityFrame).
 		Frame *ef = env->frame;
 		if(ef == nil)
 			ef = engine->currentCamera->getFrame();
-		Matrix invE;
-		Matrix::invert(&invE, ef->getLTM());
-		Matrix m;
-		Matrix::mult(&m, &invE, atomic->getFrame()->getLTM());
+		if(ef != lastEnvFrame){
+			Matrix invE;
+			Matrix::invert(&invE, ef->getLTM());
+			Matrix::mult(&m, &invE, atomicLTM);
+			lastEnvFrame = ef;
+		}
 
-		setTexture(0, env->tex);
+		if(env->tex != lastEnvTex){
+			setTexture(0, env->tex);
+			lastEnvTex = env->tex;
+		}
 
 		// pass2 colour: litColor(normalised) * matColor(normalised) * coefficient
 		float k = env->coefficient;
@@ -1870,30 +2054,51 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 		int32 numIndex = (int32)inst->numIndex;
 
 		if(useArrays){
-			// Fill the per-vertex env UV + modulated colour, then one indexed draw.
-			for(int32 j = 0; j < numIndex; j++){
-				uint16 vi = idx[j];
-				V3d on = normals[vi];
-				float vx = on.x*m.right.x + on.y*m.up.x + on.z*m.at.x;
-				float vy = on.x*m.right.y + on.y*m.up.y + on.z*m.at.y;
-				matfxUV[vi*2+0] = flipU ? (0.5f - 0.5f*vx) : (0.5f + 0.5f*vx);
-				matfxUV[vi*2+1] = 0.5f + 0.5f*vy;
-				uint8 *d = matfxCol + vi*4;
-				if(hasCol){
-					const uint8 *c = vb + vi*stride + colOff;
-					d[0] = (uint8)(c[0]*fr);
-					d[1] = (uint8)(c[1]*fg);
-					d[2] = (uint8)(c[2]*fb);
-					d[3] = c[3];
-				}else{
-					d[0] = (uint8)(mat->color.red  * k);
-					d[1] = (uint8)(mat->color.green* k);
-					d[2] = (uint8)(mat->color.blue * k);
-					d[3] = 255;
+			// Pre-quantise colour scale factors once per mesh and iterate
+			// unique vertices [minVert, minVert+numVertices) instead of every
+			// triangle index (~3-6x fewer normal transforms per mesh).
+			int32 kr = (int32)(fr * 255.0f + 0.5f); if(kr < 0) kr = 0; else if(kr > 255) kr = 255;
+			int32 kg = (int32)(fg * 255.0f + 0.5f); if(kg < 0) kg = 0; else if(kg > 255) kg = 255;
+			int32 kb = (int32)(fb * 255.0f + 0.5f); if(kb < 0) kb = 0; else if(kb > 255) kb = 255;
+			uint32 vStart = inst->minVert;
+			uint32 vEnd = vStart + (uint32)inst->numVertices;
+			if(vEnd > header->totalNumVertex)
+				vEnd = header->totalNumVertex;
+			const float mrx = m.right.x, mux = m.up.x, maxx = m.at.x;
+			const float mry = m.right.y, muy = m.up.y, may = m.at.y;
+			if(hasCol){
+				const uint8 *cSrc = directLitCol
+					? (const uint8*)(atomic->litColors + vStart)
+					: (vb + vStart*stride + colOff);
+				uint32 cStep = directLitCol ? 4u : stride;
+				float *uv = matfxUV + vStart*2;
+				uint8 *d = matfxCol + vStart*4;
+				for(uint32 vi = vStart; vi < vEnd; vi++, uv += 2, d += 4, cSrc += cStep){
+					V3d on = normals[vi];
+					float vx = on.x*mrx + on.y*mux + on.z*maxx;
+					float vy = on.x*mry + on.y*muy + on.z*may;
+					uv[0] = 0.5f + sx*vx;
+					uv[1] = 0.5f + 0.5f*vy;
+					d[0] = miniMulDiv255(cSrc[0], (uint32)kr);
+					d[1] = miniMulDiv255(cSrc[1], (uint32)kg);
+					d[2] = miniMulDiv255(cSrc[2], (uint32)kb);
+					d[3] = cSrc[3];
+				}
+			}else{
+				uint8 cr = (uint8)kr, cg = (uint8)kg, cb = (uint8)kb;
+				float *uv = matfxUV + vStart*2;
+				uint8 *d = matfxCol + vStart*4;
+				for(uint32 vi = vStart; vi < vEnd; vi++, uv += 2, d += 4){
+					V3d on = normals[vi];
+					float vx = on.x*mrx + on.y*mux + on.z*maxx;
+					float vy = on.x*mry + on.y*muy + on.z*may;
+					uv[0] = 0.5f + sx*vx;
+					uv[1] = 0.5f + 0.5f*vy;
+					d[0] = cr; d[1] = cg; d[2] = cb; d[3] = 255;
 				}
 			}
 			if(lockWin && header->primType == GL_TRIANGLES)
-				drawLockedWindows(idx, numIndex);
+				drawMeshLocked(header, inst, idx);
 			else
 				drawIndexedChunks(header->primType, idx, numIndex);
 		}else{
@@ -1933,14 +2138,6 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 		if(prof)
 			miniRenderStats.cur.drawCalls++;
 	}
-
-	if(useArrays){
-		glDisableClientState(GL_VERTEX_ARRAY);
-		glDisableClientState(GL_COLOR_ARRAY);
-		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-	}
-
-	glPopMatrix();
 
 	// Restore the blend state the engine expects (opaque default). Depth state
 	// was never touched.

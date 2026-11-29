@@ -80,6 +80,52 @@ miniSetDirectArrays(int on)
 		glEnable(MGL_ARRAY_TRANSFORMATIONS);
 }
 
+static int appliedClientPos = -1;
+static int appliedClientCol = -1;
+static int appliedClientTex = -1;
+static uint32 appliedMatrixMode = 0xFFFFFFFFu;
+
+void
+miniResetClientArrays(void)
+{
+	appliedClientPos = -1;
+	appliedClientCol = -1;
+	appliedClientTex = -1;
+	appliedMatrixMode = 0xFFFFFFFFu;
+}
+
+void
+miniSetMatrixMode(uint32 mode)
+{
+	if(mode != appliedMatrixMode){
+		glMatrixMode((GLenum)mode);
+		appliedMatrixMode = mode;
+	}
+}
+
+void
+miniSetClientArrays(int pos, int col, int tex)
+{
+	pos = pos != 0;
+	col = col != 0;
+	tex = tex != 0;
+	if(pos != appliedClientPos){
+		if(pos) glEnableClientState(GL_VERTEX_ARRAY);
+		else glDisableClientState(GL_VERTEX_ARRAY);
+		appliedClientPos = pos;
+	}
+	if(col != appliedClientCol){
+		if(col) glEnableClientState(GL_COLOR_ARRAY);
+		else glDisableClientState(GL_COLOR_ARRAY);
+		appliedClientCol = col;
+	}
+	if(tex != appliedClientTex){
+		if(tex) glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		else glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		appliedClientTex = tex;
+	}
+}
+
 // Per-frame render stats (rwministats.h). Collection is off by default: the
 // render passes gate their counters and clock reads on miniStatsEnabled, so the
 // shipping path never touches rwminiHostMicros(). showRaster publishes cur into
@@ -669,10 +715,43 @@ setWorldMatrix(Matrix *mat)
 {
 	// A 3D transform is now current; invalidate the cached 2D ortho (T4).
 	mini2DXformActive = 0;
+	miniSetMatrixMode(GL_MODELVIEW);
+	if(mini3DValid){
+		// Affine modelview = mini3DView * mat (both have last row 0,0,0,1):
+		// 36 muls + 27 adds and a single glLoadMatrixf instead of
+		// glPushMatrix + glMultMatrixf + glPopMatrix per atomic.
+		const float32 *v = mini3DView;
+		float32 mv[16];
+		float32 rx = mat->right.x, ry = mat->right.y, rz = mat->right.z;
+		float32 ux = mat->up.x,    uy = mat->up.y,    uz = mat->up.z;
+		float32 ax = mat->at.x,    ay = mat->at.y,    az = mat->at.z;
+		float32 px = mat->pos.x,   py = mat->pos.y,   pz = mat->pos.z;
+
+		mv[0]  = v[0]*rx + v[4]*ry + v[8]*rz;
+		mv[1]  = v[1]*rx + v[5]*ry + v[9]*rz;
+		mv[2]  = v[2]*rx + v[6]*ry + v[10]*rz;
+		mv[3]  = 0.0f;
+
+		mv[4]  = v[0]*ux + v[4]*uy + v[8]*uz;
+		mv[5]  = v[1]*ux + v[5]*uy + v[9]*uz;
+		mv[6]  = v[2]*ux + v[6]*uy + v[10]*uz;
+		mv[7]  = 0.0f;
+
+		mv[8]  = v[0]*ax + v[4]*ay + v[8]*az;
+		mv[9]  = v[1]*ax + v[5]*ay + v[9]*az;
+		mv[10] = v[2]*ax + v[6]*ay + v[10]*az;
+		mv[11] = 0.0f;
+
+		mv[12] = v[0]*px + v[4]*py + v[8]*pz + v[12];
+		mv[13] = v[1]*px + v[5]*py + v[9]*pz + v[13];
+		mv[14] = v[2]*px + v[6]*py + v[10]*pz + v[14];
+		mv[15] = 1.0f;
+
+		glLoadMatrixf(mv);
+		return;
+	}
 	RawMatrix raw;
 	convMatrix(&raw, mat);
-	// Modelview is already the camera view matrix (loaded in beginUpdate);
-	// world is applied on top: modelview = view * world.
 	glMultMatrixf((GLfloat*)&raw);
 }
 
@@ -680,7 +759,7 @@ static void
 setViewMatrix(float32 *view)
 {
 	mini2DXformActive = 0;
-	glMatrixMode(GL_MODELVIEW);
+	miniSetMatrixMode(GL_MODELVIEW);
 	glLoadMatrixf(view);
 }
 
@@ -688,7 +767,7 @@ static void
 setProjectionMatrix(float32 *proj)
 {
 	mini2DXformActive = 0;
-	glMatrixMode(GL_PROJECTION);
+	miniSetMatrixMode(GL_PROJECTION);
 	glLoadMatrixf(proj);
 }
 
@@ -926,7 +1005,7 @@ im2DSetXform(void)
 	// frame for MBlur/post-FX). Gated on the same toggle so the classic
 	// immediate default reloads exactly as before.
 	if(!(rwminiGetOptions()->vertexArrays && mini2DXformActive)){
-		glMatrixMode(GL_PROJECTION);
+		miniSetMatrixMode(GL_PROJECTION);
 		glLoadIdentity();
 		// zNear > zFar makes the ortho z axis pass through unchanged
 		// (z_ndc = z_eye). RW's Im2D screen Z is already a world-matching NDC
@@ -940,7 +1019,7 @@ im2DSetXform(void)
 		// buildings (lights shone through walls) and made the radar map (true
 		// 2D, but ZTESTENABLE=TRUE) test behind the world and disappear.
 		glOrtho(0.0, presentWidth, presentHeight, 0.0, 1.0, -1.0);
-		glMatrixMode(GL_MODELVIEW);
+		miniSetMatrixMode(GL_MODELVIEW);
 		glLoadIdentity();
 		// The 3D camera matrices have just been overwritten; force the next 3D
 		// draw to restore them via applyCameraMatrices().
@@ -1012,8 +1091,11 @@ imSeqIndexEnsure(int32 n)
 		imSeqIndexCap = 0;
 	}
 	imSeqIndexBuf = rwNewT(uint16, n, MEMDUR_GLOBAL);
-	if(imSeqIndexBuf)
+	if(imSeqIndexBuf){
 		imSeqIndexCap = n;
+		// Populate 0..n-1 once on growth instead of refilling every draw.
+		miniSeqIndices(imSeqIndexBuf, n);
+	}
 	return imSeqIndexBuf;
 }
 
@@ -1046,31 +1128,19 @@ im2DSubmit(PrimitiveType primType, Im2DVertex *verts, int32 numVertices,
 	   miniArrayIndicesFit(indices, (int)count) &&
 	   (indices != nil || imSeqIndexEnsure(count) != nil)){
 		miniSetDirectArrays(0);
-		glEnableClientState(GL_VERTEX_ARRAY);
+		miniSetClientArrays(1, 1, currentTextureRaster != nil);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(Im2DVertex), &verts[0].x);
-		glEnableClientState(GL_COLOR_ARRAY);
 		glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(Im2DVertex), &verts[0].r);
-		if(currentTextureRaster){
-			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		if(currentTextureRaster)
 			glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(Im2DVertex), &verts[0].u);
-		}else{
-			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-		}
 
-		const uint16 *idx = indices;
-		if(idx == nil){
-			miniSeqIndices(imSeqIndexBuf, count);
-			idx = imSeqIndexBuf;
-		}
+		const uint16 *idx = indices ? indices : imSeqIndexBuf;
 		drawIndexedChunks(primTypeMap[primType], idx, count);
 		imArrayProbeOnce();
-
-		// Leave no client-array state set for the following pass.
-		glDisableClientState(GL_VERTEX_ARRAY);
-		glDisableClientState(GL_COLOR_ARRAY);
-		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 		return;
 	}
+
+	miniSetClientArrays(0, 0, 0);
 
 	// Immediate fallback: MiniGL's immediate vertex buffer is fixed at 256
 	// entries; chunk triangle lists to 192 (64 tris) to leave clipping room.
@@ -1147,14 +1217,15 @@ SurfaceProperties im3dSurfaceProps = { 1.0f, 1.0f, 1.0f };
 void
 im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 {
-	if(world == nil){
-		static Matrix ident;
-		ident.setIdentity();
-		world = &ident;
-	}
 	applyCameraMatrices();
-	glPushMatrix();
-	setWorldMatrix(world);
+	if(world == nil){
+		mini2DXformActive = 0;
+		miniSetMatrixMode(GL_MODELVIEW);
+		if(mini3DValid)
+			glLoadMatrixf(mini3DView);
+	}else{
+		setWorldMatrix(world);
+	}
 	im3DVertices = (Im3DVertex*)vertices;
 	num3DVertices = numVertices;
 	if((flags & im3d::VERTEXUV) == 0)
@@ -1176,30 +1247,19 @@ im3DSubmit(PrimitiveType primType, const uint16 *indices, int32 numIndices)
 	   miniArrayIndicesFit(indices, (int)count) &&
 	   (indices != nil || imSeqIndexEnsure(count) != nil)){
 		miniSetDirectArrays(0);
-		glEnableClientState(GL_VERTEX_ARRAY);
+		miniSetClientArrays(1, 1, currentTextureRaster != nil);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)sizeof(Im3DVertex), &verts[0].position.x);
-		glEnableClientState(GL_COLOR_ARRAY);
 		glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)sizeof(Im3DVertex), &verts[0].r);
-		if(currentTextureRaster){
-			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		if(currentTextureRaster)
 			glTexCoordPointer(2, GL_FLOAT, (GLsizei)sizeof(Im3DVertex), &verts[0].u);
-		}else{
-			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-		}
 
-		const uint16 *idx = indices;
-		if(idx == nil){
-			miniSeqIndices(imSeqIndexBuf, count);
-			idx = imSeqIndexBuf;
-		}
+		const uint16 *idx = indices ? indices : imSeqIndexBuf;
 		drawIndexedChunks(primTypeMap[primType], idx, count);
 		imArrayProbeOnce();
-
-		glDisableClientState(GL_VERTEX_ARRAY);
-		glDisableClientState(GL_COLOR_ARRAY);
-		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 		return;
 	}
+
+	miniSetClientArrays(0, 0, 0);
 
 	// Immediate fallback: chunk triangle lists to MiniGL's 256-entry buffer
 	// (Weather/Skidmarks can submit hundreds of indices in one call).
@@ -1244,7 +1304,7 @@ im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndic
 void
 im3DEnd(void)
 {
-	glPopMatrix();
+	// setWorldMatrix() loads mini3DView * world directly (no matrix push).
 }
 
 // ---------------------------------------------------------------------------
@@ -1441,6 +1501,7 @@ initMiniGL(void)
 	// A fresh context's MGL_ARRAY_TRANSFORMATIONS default is undocumented; make
 	// the first array path issue the call rather than trust the cache.
 	miniResetDirectArrays();
+	miniResetClientArrays();
 
 	// minigl.library defaults to MGL_LOCK_MANUAL: the display must be locked
 	// before any hardware-touching GL call (texture upload, draw, clear).
