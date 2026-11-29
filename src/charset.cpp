@@ -15,6 +15,9 @@
 #ifdef RW_MINI
 #include "mini/rwmini.h"
 #endif
+#ifdef RW_OGLES2
+#include "ogles2/rwogles2.h"
+#endif
 
 
 #define PLUGIN_ID 1000	// TODO: find a better ID

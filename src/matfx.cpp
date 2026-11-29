@@ -20,6 +20,7 @@
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
 #include "mini/rwmini.h"
+#include "ogles2/rwogles2.h"
 
 #define PLUGIN_ID ID_MATFX
 
@@ -616,6 +617,8 @@ registerMatFXPlugin(void)
 	                       matfxOpen, matfxClose);
 #ifdef RW_MINI
 	mini::initMatFX();
+#elif defined(RW_OGLES2)
+	ogles2::initMatFX();
 #else
 	ps2::initMatFX();
 	xbox::initMatFX();

@@ -18,6 +18,7 @@
 #include "gl/rwgl3.h"
 #include "gl/rwwdgl.h"
 #include "mini/rwmini.h"
+#include "ogles2/rwogles2.h"
 
 #define PLUGIN_ID 0
 
@@ -235,6 +236,8 @@ Engine::init(MemoryFunctions *memfuncs)
 	// referenced (the default desktop builds register every compiled backend).
 #ifdef RW_MINI
 	mini::registerPlatformPlugins();
+#elif defined(RW_OGLES2)
+	ogles2::registerPlatformPlugins();
 #else
 	ps2::registerPlatformPlugins();
 	xbox::registerPlatformPlugins();
@@ -265,6 +268,8 @@ Engine::open(EngineOpenParams *p)
 	// Route RW file access through the host (the target volume may be a
 	// case-sensitive host directory; the default host open is stdio fopen).
 	engine->filefuncs.rwfopen = (void *(*)(const char*, const char*))rwminiHostFopen;
+#elif defined(RW_OGLES2)
+	engine->filefuncs.rwfopen = (void *(*)(const char*, const char*))rwogles2HostFopen;
 #else
 	engine->filefuncs.rwfopen = (void *(*)(const char*, const char*))fopen;
 #endif
@@ -283,6 +288,8 @@ Engine::open(EngineOpenParams *p)
 	engine->device = gl3::renderdevice;
 #elif RW_MINI
 	engine->device = mini::renderdevice;
+#elif RW_OGLES2
+	engine->device = ogles2::renderdevice;
 #elif RW_D3D9
 	engine->device = d3d::renderdevice;
 #else
@@ -352,7 +359,7 @@ Engine::term(void)
 
 	// This has to be reset because it won't be opened again otherwise
 	// TODO: maybe reset more stuff here?
-#ifndef RW_MINI
+#if !defined(RW_MINI) && !defined(RW_OGLES2)
 	d3d::nativeRasterOffset = 0;
 #endif
 

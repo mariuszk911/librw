@@ -19,6 +19,7 @@
 #include "gl/rwwdgl.h"
 #include "gl/rwgl3.h"
 #include "mini/rwmini.h"
+#include "ogles2/rwogles2.h"
 
 #define PLUGIN_ID 2
 
@@ -244,6 +245,10 @@ destroyNativeData(void *object, int32 offset, int32 size)
 	if(geometry->instData->platform == PLATFORM_MINI)
 		return mini::destroyNativeData(object, offset, size);
 	return object;
+#elif defined(RW_OGLES2)
+	if(geometry->instData->platform == PLATFORM_OGLES2)
+		return ogles2::destroyNativeData(object, offset, size);
+	return object;
 #else
 	if(geometry->instData->platform == PLATFORM_PS2)
 		return ps2::destroyNativeData(object, offset, size);
@@ -264,8 +269,8 @@ destroyNativeData(void *object, int32 offset, int32 size)
 static Stream*
 readNativeData(Stream *stream, int32 len, void *object, int32 o, int32 s)
 {
-#ifdef RW_MINI
-	// Platform-native geometry is not used by the MINI backend; skip.
+#if defined(RW_MINI) || defined(RW_OGLES2)
+	// Platform-native geometry is not used by the MINI/OGLES2 backends; skip.
 	stream->seek(len);
 	return stream;
 #else
@@ -303,7 +308,7 @@ readNativeData(Stream *stream, int32 len, void *object, int32 o, int32 s)
 static Stream*
 writeNativeData(Stream *stream, int32 len, void *object, int32 o, int32 s)
 {
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 	return stream;
 #else
 	Geometry *geometry = (Geometry*)object;
@@ -326,7 +331,7 @@ writeNativeData(Stream *stream, int32 len, void *object, int32 o, int32 s)
 static int32
 getSizeNativeData(void *object, int32 offset, int32 size)
 {
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 	return 0;
 #else
 	Geometry *geometry = (Geometry*)object;

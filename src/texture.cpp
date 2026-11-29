@@ -18,6 +18,7 @@
 #include "d3d/rwd3dimpl.h"
 #include "gl/rwgl3.h"
 #include "mini/rwmini.h"
+#include "ogles2/rwogles2.h"
 
 #define PLUGIN_ID 0
 
@@ -482,6 +483,9 @@ Texture::streamReadNative(Stream *stream)
 	// converts the resulting raster to the current platform.
 	(void)platform;
 	return mini::readNativeTexture(stream);
+#elif defined(RW_OGLES2)
+	(void)platform;
+	return ogles2::readNativeTexture(stream);
 #else
 	if(platform == FOURCC_PS2)
 		return ps2::readNativeTexture(stream);
@@ -506,6 +510,11 @@ Texture::streamWriteNative(Stream *stream)
 		mini::writeNativeTexture(this, stream);
 	else
 		assert(0 && "unsupported platform");
+#elif defined(RW_OGLES2)
+	if(this->raster->platform == PLATFORM_OGLES2)
+		ogles2::writeNativeTexture(this, stream);
+	else
+		assert(0 && "unsupported platform");
 #else
 	if(this->raster->platform == PLATFORM_PS2)
 		ps2::writeNativeTexture(this, stream);
@@ -528,6 +537,11 @@ Texture::streamGetSizeNative(void)
 #ifdef RW_MINI
 	if(this->raster->platform == PLATFORM_MINI)
 		return mini::getSizeNativeTexture(this);
+	assert(0 && "unsupported platform");
+	return 0;
+#elif defined(RW_OGLES2)
+	if(this->raster->platform == PLATFORM_OGLES2)
+		return ogles2::getSizeNativeTexture(this);
 	assert(0 && "unsupported platform");
 	return 0;
 #else

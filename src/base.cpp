@@ -33,6 +33,8 @@ int32 build = 0xFFFF;
 	int32 platform = PLATFORM_GL3;
 #elif RW_MINI
 	int32 platform = PLATFORM_MINI;
+#elif RW_OGLES2
+	int32 platform = PLATFORM_OGLES2;
 #elif RW_D3D9
 	int32 platform = PLATFORM_D3D9;
 #else
@@ -568,7 +570,7 @@ void
 Matrix::makeRotation(Matrix *dst, const V3d *axis, float32 angle)
 {
 	float32 len = dot(*axis, *axis);
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 	// Degenerate/near-zero axis: no meaningful rotation. Return identity rather
 	// than normalising a tiny axis (sqrtf of denormals is unreliable on the
 	// AmigaOS libm) or collapsing v=(0,0,0) to a scale-by-cos(theta). MINI-only:

@@ -20,6 +20,7 @@
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
 #include "mini/rwmini.h"
+#include "ogles2/rwogles2.h"
 
 #define PLUGIN_ID ID_SKIN
 
@@ -121,7 +122,7 @@ readSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 
 	if(geometry->instData){
 		// TODO: function pointers
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 		assert(0 && "unsupported native skin platform");
 		return nil;
 #else
@@ -185,7 +186,7 @@ writeSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 	Geometry *geometry = (Geometry*)object;
 
 	if(geometry->instData){
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 		assert(0 && "unsupported native skin platform");
 		return nil;
 #else
@@ -236,7 +237,7 @@ getSizeSkin(void *object, int32 offset, int32)
 	Geometry *geometry = (Geometry*)object;
 
 	if(geometry->instData){
-#ifdef RW_MINI
+#if defined(RW_MINI) || defined(RW_OGLES2)
 		assert(0 && "unsupported native skin platform");
 		return -1;
 #else
@@ -385,6 +386,8 @@ registerSkinPlugin(void)
 	                       skinOpen, skinClose);
 #ifdef RW_MINI
 	mini::initSkin();
+#elif defined(RW_OGLES2)
+	ogles2::initSkin();
 #else
 	ps2::initSkin();
 	xbox::initSkin();

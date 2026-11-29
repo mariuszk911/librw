@@ -47,6 +47,11 @@
 #define RWDEVICE mini
 #endif
 
+// AmigaOS ogles2.library (GLES2 / V3D 4.2) lean backend.
+#ifdef RW_OGLES2
+#define RWDEVICE ogles2
+#endif
+
 namespace rw {
 
 #ifdef RW_PS2
@@ -555,7 +560,8 @@ enum Platform
 
 	PLATFORM_WDGL = 11,	// WarDrum OpenGL
 	PLATFORM_GL3  = 12,	// my GL3 implementation
-	PLATFORM_MINI = 13,	// AmigaOS fixed-function MiniGL (minigl.library)
+	PLATFORM_MINI   = 13,	// AmigaOS fixed-function MiniGL (minigl.library)
+	PLATFORM_OGLES2 = 14,	// AmigaOS ogles2.library (GLES2)
 
 	NUM_PLATFORMS,
 
@@ -630,6 +636,7 @@ enum PluginID
 	ID_RASTERWDGL    = MAKEPLUGINID(VEND_RASTER, PLATFORM_WDGL),
 	ID_RASTERGL3     = MAKEPLUGINID(VEND_RASTER, PLATFORM_GL3),
 	ID_RASTERMINI    = MAKEPLUGINID(VEND_RASTER, PLATFORM_MINI),
+	ID_RASTEROGLES2  = MAKEPLUGINID(VEND_RASTER, PLATFORM_OGLES2),
 
 	// anything driver/device related (only as allocation tag)
 	ID_DRIVER        = MAKEPLUGINID(VEND_DRIVER, 0)

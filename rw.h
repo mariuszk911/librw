@@ -24,3 +24,4 @@
 #include "src/gl/rwgl3shader.h"
 #include "src/gl/rwgl3plg.h"
 #include "src/mini/rwmini.h"
+#include "src/ogles2/rwogles2.h"
