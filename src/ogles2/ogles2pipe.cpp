@@ -237,14 +237,17 @@ buildGeometryBuffers(Geometry *geo, InstanceDataHeader *header, bool includeSkin
 		if(skin){
 			const float *w = &skin->weights[i*4];
 			const uint8 *idx = &skin->indices[i*4];
-			fp[9]  = w[0];
-			fp[10] = w[1];
-			fp[11] = w[2];
-			fp[12] = w[3];
-			p[52] = idx[0];
-			p[53] = idx[1];
-			p[54] = idx[2];
-			p[55] = idx[3];
+			int32 maxBone = skin->numBones;
+			if(maxBone > OGLES2_MAX_BONES) maxBone = OGLES2_MAX_BONES;
+			for(int k = 0; k < 4; k++){
+				if(w[k] == 0.0f || idx[k] >= maxBone){
+					fp[9 + k] = 0.0f;
+					p[52 + k] = 0;
+				}else{
+					fp[9 + k] = w[k];
+					p[52 + k] = idx[k];
+				}
+			}
 		}
 	}
 
@@ -540,6 +543,8 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	}
 
 	int numBones = skin->numBones;
+	if(hier->numNodes < numBones)
+		numBones = hier->numNodes;
 	if(numBones > OGLES2_MAX_BONES)
 		numBones = OGLES2_MAX_BONES;
 
