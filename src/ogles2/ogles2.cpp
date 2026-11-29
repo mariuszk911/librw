@@ -901,6 +901,7 @@ im3DSetupDraw(void)
 	setUniformMVP(PROG_IM3D, im3dMvp);
 	setUniformFog(PROG_IM3D, camFogStart, camFogEnd,
 	              rsCache.fogEnable ? 0.0f : 1.0f, rsCache.fogColor);
+	setBlendEnabled(rsCache.vertexAlpha);
 	setCullMode(rsCache.cullMode);
 	bindVBO(im3dVbo);
 	invalidateAttribCache(0);
