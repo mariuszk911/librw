@@ -102,7 +102,36 @@ rwogles2GetWindowHandle(void)
 }
 
 static void
-enumerateVideoModes(void)
+addVideoMode(int32 w, int32 h, unsigned long modeID)
+{
+	int i;
+	if(w <= 0 || h <= 0 || g_numModes >= MAX_VIDEOMODES)
+		return;
+	for(i = 0; i < g_numModes; i++)
+		if(g_modes[i].width == w && g_modes[i].height == h)
+			return;
+	// Ascending by area, then width, like the host list.
+	i = g_numModes;
+	while(i > 0 && (g_modes[i-1].width * g_modes[i-1].height > w * h ||
+	                (g_modes[i-1].width * g_modes[i-1].height == w * h &&
+	                 g_modes[i-1].width > w))){
+		g_modes[i] = g_modes[i-1];
+		i--;
+	}
+	g_modes[i].width = w;
+	g_modes[i].height = h;
+	g_modes[i].depth = 32;
+	g_modes[i].flags = VIDEOMODEEXCLUSIVE;
+	g_modes[i].modeID = modeID;
+	g_numModes++;
+}
+
+// The list is built once per run so the frontend's mode indices stay valid
+// across mode switches. It holds the >=24-bit display-database sizes plus the
+// requested (reVC.ini / REVC_MODE) size, which setupContext() opens through
+// a matching mode ID or, failing that, an ogles2-owned window.
+static void
+enumerateVideoModes(int32 reqW, int32 reqH)
 {
 	if(g_modesEnumerated)
 		return;
@@ -113,22 +142,20 @@ enumerateVideoModes(void)
 	unsigned long modeIDs[MAX_VIDEOMODES];
 	int n = rwogles2HostGetModes(widths, heights, modeIDs, MAX_VIDEOMODES);
 	g_numModes = 0;
-	for(int i = 0; i < n && g_numModes < MAX_VIDEOMODES; i++){
-		g_modes[g_numModes].width = widths[i];
-		g_modes[g_numModes].height = heights[i];
-		g_modes[g_numModes].depth = 32;
-		g_modes[g_numModes].flags = VIDEOMODEEXCLUSIVE;
-		g_modes[g_numModes].modeID = modeIDs[i];
-		g_numModes++;
-	}
-	if(g_numModes == 0){
-		g_modes[0].width = 640;
-		g_modes[0].height = 480;
-		g_modes[0].depth = 32;
-		g_modes[0].flags = 0;
-		g_modes[0].modeID = 0;
-		g_numModes = 1;
-	}
+	for(int i = 0; i < n; i++)
+		addVideoMode(widths[i], heights[i], modeIDs[i]);
+	addVideoMode(reqW, reqH, 0);
+	if(g_numModes == 0)
+		addVideoMode(640, 480, 0);
+	g_currMode = 0;
+	ogles2Log("ogles2: %d video mode(s), requested %dx%d",
+	          (int)g_numModes, (int)reqW, (int)reqH);
+}
+
+static void
+enumerateVideoModes(void)
+{
+	enumerateVideoModes(0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -955,105 +982,284 @@ im3DEnd(void)
 // Device open / init / close
 // ---------------------------------------------------------------------------
 
+// One GL context for the whole run.
+//
+// ogles2.library does not support two contexts at once, and the game's
+// textures, geometry buffers and models outlive the engine restart of a
+// video-mode change (_psSetVideoMode), keeping their GL names. Destroying the
+// context under them, or creating a second one beside it, crashed the
+// machine after a few switches. So the context is created once, on a window
+// (OGLES2_CCT_WINDOW), and a mode change only points it at another window
+// with aglSetParams2(OGLES2_CCT_WINDOW): the host opens the new fullscreen
+// screen and backdrop window (or the Workbench window), the context is
+// retargeted, one frame is shown there, and only then is the previous screen
+// closed.
+//
+// The target is chosen at DEVICEINIT, after psSelectDevice() has picked the
+// video mode (DEVICESETVIDEOMODE), so the screen opens at the selected size.
+//
+// Fallback: when the host cannot open a screen at all, the context is
+// created on an ogles2-opened MODEID screen as before; such a context cannot
+// be retargeted and is destroyed at every DEVICETERM.
+static void *g_openWindow = NULL;	// host Workbench window (windowed mode)
+static int32 g_openWidth = 0;
+static int32 g_openHeight = 0;
+
+static bool  g_modeSwitch = false;	// engine restart for a mode change
+static bool  g_libOpen = false;
+static bool  g_inited = false;		// DEVICEINIT done, DEVICETERM not yet
+static bool  g_ctxOnWindow = false;	// g_ctx was created with CCT_WINDOW
+static void *g_fsWindow = NULL;		// host fullscreen window we render into
+static void *g_prevFsWindow = NULL;	// previous one, closed after retarget
+
+static void
+closeFullscreen(void **win)
+{
+	if(*win){
+		rwogles2HostCloseFullscreen(*win);
+		*win = NULL;
+	}
+}
+
+static void
+destroyContext(void)
+{
+	if(g_ctx){
+		ogles2Log("ogles2: destroying context %p", g_ctx);
+		aglMakeCurrent(NULL);
+		aglDestroyContext(g_ctx);
+		g_ctx = NULL;
+		g_ctxOnWindow = false;
+	}
+	g_window = NULL;
+	closeFullscreen(&g_fsWindow);
+	closeFullscreen(&g_prevFsWindow);
+}
+
+static void
+releaseLibrary(void)
+{
+	destroyContext();
+	if(g_libOpen){
+		OGLES2Close();
+		g_libOpen = false;
+	}
+}
+
+extern "C" void
+rwogles2SetModeSwitch(int on)
+{
+	g_modeSwitch = on != 0;
+	if(!g_modeSwitch && !g_inited && (g_ctx != NULL || g_libOpen)){
+		// The restart failed: nothing will retarget the kept context.
+		ogles2Log("ogles2: mode switch failed, releasing the context");
+		releaseLibrary();
+	}
+}
+
 static int
 openDevice(EngineOpenParams *params)
 {
-	ogles2Log("ogles2: OGLES2Open()...");
-	if(!OGLES2Open()){
-		ogles2Log("OGLES2Open failed (ogles2.library v%d+ not found)", OGLES2_VERSION);
-		return 0;
+	if(!g_libOpen){
+		ogles2Log("ogles2: OGLES2Open()...");
+		if(!OGLES2Open()){
+			ogles2Log("OGLES2Open failed (ogles2.library v%d+ not found)", OGLES2_VERSION);
+			return 0;
+		}
+		g_libOpen = true;
 	}
 
-	enumerateVideoModes();
+	g_openWindow = params ? params->window : NULL;
+	g_openWidth = (params && params->width > 0) ? params->width : 0;
+	g_openHeight = (params && params->height > 0) ? params->height : 0;
+	enumerateVideoModes(g_openWidth, g_openHeight);
+	return 1;
+}
+
+// Candidate mode IDs for the current mode: the listed one first, then every
+// other >=24-bit ID of that size (widest format first).
+static int
+modeCandidates(unsigned long *cands, int max)
+{
+	int w = g_modes[g_currMode].width;
+	int h = g_modes[g_currMode].height;
+	int nc = 0;
+	if(g_modes[g_currMode].modeID != 0)
+		cands[nc++] = g_modes[g_currMode].modeID;
+	unsigned long more[32];
+	int nm = rwogles2HostGetModeCandidates(w, h, more, 32);
+	for(int i = 0; i < nm && nc < max; i++)
+		if(nc == 0 || more[i] != cands[0])
+			cands[nc++] = more[i];
+	return nc;
+}
+
+static void *
+createOnWindow(void *win, ULONG depthBits, ULONG vsync, ULONG *err)
+{
+	*err = OGLES2_CCE_OK;
+	return aglCreateContextTags2(err,
+		OGLES2_CCT_WINDOW, (ULONG)win,
+		OGLES2_CCT_DEPTH, depthBits,
+		OGLES2_CCT_STENCIL, 0,
+		OGLES2_CCT_VSYNC, vsync,
+		TAG_DONE);
+}
+
+// Legacy path: ogles2 opens the screen itself (MODEID) or its own window.
+static void *
+createOnModeID(ULONG depthBits, ULONG vsync, ULONG *err)
+{
+	int w = g_modes[g_currMode].width;
+	int h = g_modes[g_currMode].height;
+	unsigned long cands[32];
+	int nc = modeCandidates(cands, 32);
+	void *ctx = NULL;
+	for(int i = 0; i < nc && ctx == NULL; i++){
+		*err = OGLES2_CCE_OK;
+		ctx = aglCreateContextTags2(err,
+			OGLES2_CCT_MODEID, (ULONG)cands[i],
+			OGLES2_CCT_DEPTH, depthBits,
+			OGLES2_CCT_STENCIL, 0,
+			OGLES2_CCT_VSYNC, vsync,
+			TAG_DONE);
+		ogles2Log("ogles2: MODEID 0x%lx %s (err=%lu)", (unsigned long)cands[i],
+		          ctx ? "accepted" : "rejected", (unsigned long)*err);
+	}
+	if(ctx == NULL){
+		ogles2Log("ogles2: falling back to ogles2-owned %dx%d window", w, h);
+		*err = OGLES2_CCE_OK;
+		ctx = aglCreateContextTags2(err,
+			OGLES2_CCT_PISTORM_WIDTH, (ULONG)w,
+			OGLES2_CCT_PISTORM_HEIGHT, (ULONG)h,
+			OGLES2_CCT_DEPTH, depthBits,
+			OGLES2_CCT_STENCIL, 0,
+			OGLES2_CCT_VSYNC, vsync,
+			TAG_DONE);
+	}
+	return ctx;
+}
+
+static int
+setupContext(void)
+{
 	const RwOgles2Options *opt = rwogles2GetOptions();
 	ULONG depthBits = (ULONG)(opt->depthBits == 24 ? 24 : 16);
 	ULONG vsync = opt->vsync ? TRUE : FALSE;
 	ULONG err = OGLES2_CCE_OK;
 
-	g_ctx = NULL;
-	g_window = NULL;
-
-	if(params && params->window != nil){
-		ogles2Log("ogles2: creating windowed context (win=%p depth=%lu vsync=%lu)",
-		          params->window, (unsigned long)depthBits, (unsigned long)vsync);
-		g_ctx = aglCreateContextTags2(&err,
-			OGLES2_CCT_WINDOW, (ULONG)params->window,
-			OGLES2_CCT_DEPTH, depthBits,
-			OGLES2_CCT_STENCIL, 0,
-			OGLES2_CCT_VSYNC, vsync,
-			TAG_DONE);
-		g_window = params->window;
-	}else{
-		int w = (params && params->width > 0) ? params->width : g_modes[g_currMode].width;
-		int h = (params && params->height > 0) ? params->height : g_modes[g_currMode].height;
+	// 1. The window to render into.
+	void *target = g_openWindow;
+	void *newFs = NULL;
+	if(target == NULL){
 		unsigned long cands[32];
-		int nc = rwogles2HostGetModeCandidates(w, h, cands, 32);
-		ogles2Log("ogles2: probing %d mode candidate(s) for %dx%d (depth=%lu vsync=%lu)",
-		          nc, w, h, (unsigned long)depthBits, (unsigned long)vsync);
-		for(int i = 0; i < nc && g_ctx == NULL; i++){
-			err = OGLES2_CCE_OK;
-			g_ctx = aglCreateContextTags2(&err,
-				OGLES2_CCT_MODEID, (ULONG)cands[i],
-				OGLES2_CCT_DEPTH, depthBits,
-				OGLES2_CCT_STENCIL, 0,
-				OGLES2_CCT_VSYNC, vsync,
-				TAG_DONE);
-			if(g_ctx != NULL){
-				ogles2Log("ogles2: accepted modeID 0x%lx", (unsigned long)cands[i]);
-			}else{
-				ogles2Log("ogles2: modeID 0x%lx rejected (err=%lu)",
-				          (unsigned long)cands[i], (unsigned long)err);
+		int nc = modeCandidates(cands, 32);
+		newFs = rwogles2HostOpenFullscreen(g_modes[g_currMode].width,
+		                                   g_modes[g_currMode].height, cands, nc);
+		target = newFs;
+	}
+	ogles2Log("ogles2: mode %d %dx%d -> %s window %p", (int)g_currMode,
+	          (int)g_modes[g_currMode].width, (int)g_modes[g_currMode].height,
+	          g_openWindow ? "Workbench" : "fullscreen", target);
+
+	// 2. Retarget the existing context, or create the one context.
+	if(g_ctx != NULL && g_ctxOnWindow && target != NULL){
+		ogles2Log("ogles2: retargeting context %p", g_ctx);
+		aglMakeCurrent(g_ctx);
+		aglSetParamsTags2(OGLES2_CCT_WINDOW, (ULONG)target, TAG_DONE);
+	}else{
+		if(g_ctx != NULL)
+			destroyContext();	// legacy MODEID context: cannot retarget
+		if(target != NULL){
+			g_ctx = createOnWindow(target, depthBits, vsync, &err);
+			g_ctxOnWindow = g_ctx != NULL;
+			if(g_ctx == NULL){
+				ogles2Log("ogles2: context on window failed (err=%lu)", (unsigned long)err);
+				closeFullscreen(&newFs);
+				target = NULL;
 			}
 		}
-		if(g_ctx == NULL){
-			ogles2Log("ogles2: falling back to ogles2-owned %dx%d window", w, h);
-			err = OGLES2_CCE_OK;
-			g_ctx = aglCreateContextTags2(&err,
-				OGLES2_CCT_PISTORM_WIDTH, (ULONG)w,
-				OGLES2_CCT_PISTORM_HEIGHT, (ULONG)h,
-				OGLES2_CCT_DEPTH, depthBits,
-				OGLES2_CCT_STENCIL, 0,
-				OGLES2_CCT_VSYNC, vsync,
-				TAG_DONE);
+		if(g_ctx == NULL && g_openWindow == NULL){
+			closeFullscreen(&g_prevFsWindow);
+			g_ctx = createOnModeID(depthBits, vsync, &err);
+			g_ctxOnWindow = false;
 		}
+		if(g_ctx == NULL){
+			ogles2Log("aglCreateContextTags2 failed (err=%lu)", (unsigned long)err);
+			return 0;
+		}
+		aglMakeCurrent(g_ctx);
+		ogles2Log("ogles2: created context %p", g_ctx);
 	}
 
-	if(g_ctx == NULL){
-		ogles2Log("aglCreateContextTags2 failed (err=%lu)", (unsigned long)err);
-		OGLES2Close();
-		return 0;
-	}
-	aglMakeCurrent(g_ctx);
-	if(g_window == NULL){
+	g_fsWindow = newFs;
+	g_window = target;
+	if(g_window == NULL)
 		aglSetParamsTags2(OGLES2_CCT_PISTORM_GET_WINDOW, (ULONG)&g_window, TAG_DONE);
-	}
-	ogles2Log("ogles2: context ready (ctx=%p win=%p)", g_ctx, g_window);
+
+	// 3. Show one frame on the new target before the old screen goes, so
+	// the library no longer references the old window when it is closed.
+	ULONG sw = 0, sh = 0;
+	aglSetParamsTags2(OGLES2_CCT_GET_WIDTH, (ULONG)&sw,
+	                  OGLES2_CCT_GET_HEIGHT, (ULONG)&sh, TAG_DONE);
+	glViewport(0, 0, (GLsizei)sw, (GLsizei)sh);
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	aglSwapBuffers();
+	closeFullscreen(&g_prevFsWindow);
+
+	ogles2Log("ogles2: context ready (ctx=%p win=%p surface %lux%lu)", g_ctx, g_window,
+	          (unsigned long)sw, (unsigned long)sh);
 	return 1;
+}
+
+static void
+termDevice(void)
+{
+	if(!g_inited && g_ctx == NULL)
+		return;
+	if(g_inited && g_ctx){
+		ogles2Log("ogles2: term (ctx=%p, %s)", g_ctx,
+		          g_modeSwitch && g_ctxOnWindow ? "keep for switch" : "destroy");
+		im2DClose();
+		im3DClose();
+		destroyShaders();
+		if(whiteTex){
+			glDeleteTextures(1, &whiteTex);
+			whiteTex = 0;
+		}
+	}
+	g_inited = false;
+	if(g_modeSwitch && g_ctxOnWindow){
+		// Keep the context current (objects freed by the game in between
+		// stay valid); its fullscreen window is closed after the retarget.
+		if(g_fsWindow){
+			closeFullscreen(&g_prevFsWindow);
+			g_prevFsWindow = g_fsWindow;
+			g_fsWindow = NULL;
+		}
+	}else{
+		destroyContext();
+	}
+	resetGLStateCache();
 }
 
 static void
 closeDevice(void)
 {
-	im2DClose();
-	im3DClose();
-	destroyShaders();
-	if(whiteTex){
-		glDeleteTextures(1, &whiteTex);
-		whiteTex = 0;
-	}
-	if(g_ctx){
-		aglMakeCurrent(NULL);
-		aglDestroyContext(g_ctx);
-		g_ctx = NULL;
-	}
-	OGLES2Close();
-	g_window = NULL;
-	resetGLStateCache();
+	termDevice();
+	if(!g_modeSwitch || !g_ctxOnWindow)
+		releaseLibrary();
+	g_openWindow = NULL;
 }
 
 static int
 initDevice(void)
 {
+	if(!setupContext())
+		return 0;
+	g_inited = true;
+
 	resetGLStateCache();
 
 	GLint maxTex = 1024;
@@ -1102,6 +1308,9 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 		return 1;
 	case DEVICEINIT:
 		return initDevice();
+	case DEVICETERM:
+		termDevice();
+		return 1;
 	case DEVICEFINALIZE:
 		return 1;
 	case DEVICEGETNUMSUBSYSTEMS:

@@ -27,6 +27,14 @@ int rwogles2HostGetModes(int *widths, int *heights, unsigned long *modeIDs, int 
 /* Fill modeIDs with all >=24-bit candidate modeIDs matching (width, height). */
 int rwogles2HostGetModeCandidates(int width, int height, unsigned long *modeIDs, int maxModes);
 
+/* Open a fullscreen screen of width x height (trying modeIDs in order) with a
+ * borderless backdrop window covering it; return the window (struct Window *)
+ * or NULL. The backend renders into it with OGLES2_CCT_WINDOW. */
+void *rwogles2HostOpenFullscreen(int width, int height,
+                                 const unsigned long *modeIDs, int numModeIDs);
+/* Close a window returned by rwogles2HostOpenFullscreen() and its screen. */
+void rwogles2HostCloseFullscreen(void *window);
+
 typedef struct RwOgles2Options {
 	int vsync;      /* OGLES2_CCT_VSYNC (default 0) */
 	int depthBits;  /* OGLES2_CCT_DEPTH: 16 or 24 (default 16) */
@@ -53,6 +61,12 @@ void rwogles2GetFrameStats(RwOgles2Stats *out);
 
 /* Fullscreen backdrop Window * returned by OGLES2_CCT_PISTORM_GET_WINDOW. */
 void *rwogles2GetWindowHandle(void);
+
+/* Bracket an engine restart for a video-mode change: while on, the device
+ * keeps its GL context (and ogles2.library) across DEVICETERM/DEVICECLOSE and
+ * the next context shares its objects, so textures and buffers that outlive
+ * the restart stay valid. Turn it off after the restart, failed or not. */
+void rwogles2SetModeSwitch(int on);
 
 #ifdef __cplusplus
 }

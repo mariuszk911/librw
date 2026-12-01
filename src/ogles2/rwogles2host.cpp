@@ -38,6 +38,14 @@ RWOGLES2_WEAK int rwogles2HostGetModeCandidates(int width, int height,
 	return 0;
 }
 
+RWOGLES2_WEAK void *rwogles2HostOpenFullscreen(int width, int height,
+                                               const unsigned long *modeIDs, int numModeIDs)
+{
+	(void)width; (void)height; (void)modeIDs; (void)numModeIDs;
+	return NULL;	/* the backend falls back to an ogles2-opened screen */
+}
+RWOGLES2_WEAK void rwogles2HostCloseFullscreen(void *window) { (void)window; }
+
 void
 rwogles2SetOptions(const RwOgles2Options *o)
 {

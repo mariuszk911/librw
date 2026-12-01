@@ -330,7 +330,12 @@ Engine::start(void)
 		return 0;
 	}
 
-	engine->device.system(DEVICEINIT, nil, 0);
+	// A device that cannot create its context must stop the start here;
+	// constructing the plugins on top of it crashes.
+	if(!engine->device.system(DEVICEINIT, nil, 0)){
+		RWERROR((ERR_ENGINESTART));
+		return 0;
+	}
 
 	Engine::s_plglist.construct(engine);
 	for(uint i = 0; i < NUM_PLATFORMS; i++)
