@@ -772,7 +772,10 @@ instancePipe(rw::ObjPipeline *pipe, Atomic *atomic)
 	Geometry *geo = atomic->geometry;
 	if(geo == nil) return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
-	if(header && header->serialNumber == geo->meshHeader->serialNum)
+	// A geometry the game relocked (e.g. the animated water mesh) must be
+	// reinstanced even when the mesh itself did not change.
+	if(header && header->serialNumber == geo->meshHeader->serialNum &&
+	   !geo->lockedSinceInst)
 		return;
 	ObjPipeline *op = (ObjPipeline*)pipe;
 	if(header == nil){
@@ -785,6 +788,7 @@ instancePipe(rw::ObjPipeline *pipe, Atomic *atomic)
 		op->instanceCB(geo, header, 1);
 	}
 	header->serialNumber = geo->meshHeader->serialNum;
+	geo->lockedSinceInst = 0;
 }
 
 static void
@@ -805,7 +809,8 @@ renderPipe(rw::ObjPipeline *pipe, Atomic *atomic)
 	Geometry *geo = atomic->geometry;
 	if(geo == nil) return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
-	if(header == nil || header->serialNumber != geo->meshHeader->serialNum){
+	if(header == nil || header->serialNumber != geo->meshHeader->serialNum ||
+	   geo->lockedSinceInst){
 		instancePipe(pipe, atomic);
 		header = (InstanceDataHeader*)geo->instData;
 	}
