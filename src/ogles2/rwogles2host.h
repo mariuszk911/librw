@@ -56,6 +56,16 @@ typedef struct RwOgles2Stats {
 	unsigned int vertexArrays;
 } RwOgles2Stats;
 
+/* Texture accounting (always on, a few integer increments per texture). */
+typedef struct RwOgles2TexStats {
+	unsigned int live, created, destroyed;	/* GL texture objects */
+	unsigned int uploads;			/* glTexImage2D / glCompressedTexImage2D calls */
+	unsigned int uploadBytes;		/* bytes handed to those calls, wraps at 4 GB */
+	unsigned int glErrors;			/* uploads followed by a GL error */
+	unsigned int lastGlError;		/* GL error code of the last such upload */
+} RwOgles2TexStats;
+void rwogles2GetTexStats(RwOgles2TexStats *out);
+
 void rwogles2StatsEnable(int on);
 void rwogles2GetFrameStats(RwOgles2Stats *out);
 

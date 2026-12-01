@@ -17,6 +17,29 @@
 #include "rwogles2.h"
 #include "../mini/minidecode.h"
 
+static RwOgles2TexStats gTexStats;
+
+extern "C" void
+rwogles2GetTexStats(RwOgles2TexStats *out)
+{
+	if(out)
+		*out = gTexStats;
+}
+
+static void
+texUploaded(unsigned int bytes)
+{
+	GLenum e = glGetError();
+
+	gTexStats.uploads++;
+	gTexStats.uploadBytes += bytes;
+	if(e != GL_NO_ERROR){
+		gTexStats.glErrors++;
+		gTexStats.lastGlError = (unsigned int)e;
+	}
+}
+
+
 namespace rw {
 namespace ogles2 {
 
@@ -196,6 +219,8 @@ rasterCreateTexture(Raster *raster)
 	ras->numLevels = 1;
 	raster->stride = raster->width * ras->bpp;
 	glGenTextures(1, &ras->texid);
+	gTexStats.created++;
+	gTexStats.live++;
 	return raster;
 }
 
@@ -259,6 +284,7 @@ rasterUnlock(Raster *raster, int32 level)
 		glTexImage2D(GL_TEXTURE_2D, level, ras->format,
 		             raster->width, raster->height,
 		             0, ras->format, ras->type, raster->pixels);
+		texUploaded((unsigned int)raster->stride * (unsigned int)raster->height);
 		ras->hasStorage = 1;
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -541,6 +567,8 @@ readNativeTexture(Stream *stream)
 			ras->hasSmoothAlpha = smooth;
 			ras->numLevels = 1;
 			glGenTextures(1, &ras->texid);
+			gTexStats.created++;
+			gTexStats.live++;
 			setActiveTexUnit(0);
 			glBindTexture(GL_TEXTURE_2D, ras->texid);
 			appliedTexId[0] = ras->texid;
@@ -548,6 +576,7 @@ readNativeTexture(Stream *stream)
 			                       glfmt,
 			                       width, height, 0,
 			                       (GLsizei)need, data);
+			texUploaded((unsigned int)need);
 			ras->hasStorage = 1;
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -684,6 +713,8 @@ destroyNativeRaster(void *object, int32 offset, int32)
 	if(ras->texid){
 		evictTextureBinding(raster);
 		glDeleteTextures(1, &ras->texid);
+		gTexStats.destroyed++;
+		if(gTexStats.live) gTexStats.live--;
 		ras->texid = 0;
 	}
 	return object;
