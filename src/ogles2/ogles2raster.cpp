@@ -417,6 +417,22 @@ rasterToImage(Raster *raster)
 // Native TXD reader (D3D8 / D3D9)
 // ---------------------------------------------------------------------------
 
+// Whether a native DXT texture is drawn with alpha. DXT1's three-colour mode
+// gives index 3 transparent black, but encoders also use that mode for
+// opaque black, so the TXD's own hasAlpha flag decides, as in librw's D3D
+// loader (d3d8.cpp: ras->hasAlpha = the flag): without it the texture is
+// opaque and those texels black. DXT3/DXT5 alpha is unambiguous.
+static void
+dxtAlpha(int32 compression, const uint8 *data, int32 width, int32 height,
+         int32 hdrAlpha, int *any, int *smooth)
+{
+	miniDXTAlphaFlags(compression, data, width, height, any, smooth);
+	if(compression == 1 && !hdrAlpha){
+		*any = 0;
+		*smooth = 0;
+	}
+}
+
 Texture *
 readNativeTexture(Stream *stream)
 {
@@ -439,7 +455,7 @@ readNativeTexture(Stream *stream)
 	stream->read8(tex->mask, 32);
 
 	uint32 format = stream->readU32();
-	stream->readI32();	// hasAlpha
+	int32 hdrAlpha = stream->readI32();	// the TXD's own alpha flag
 	int32 width = stream->readU16();
 	int32 height = stream->readU16();
 	int32 depth = stream->readU8();
@@ -511,7 +527,7 @@ readNativeTexture(Stream *stream)
 	if(compression == 1 && rwogles2GetOptions()->hwDxt1 &&
 	   width <= maxTex && height <= maxTex){
 		int any, smooth;
-		miniDXTAlphaFlags(1, data, width, height, &any, &smooth);
+		dxtAlpha(1, data, width, height, hdrAlpha, &any, &smooth);
 		GLenum glfmt = any ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
 		int d = any ? 32 : 24;
 		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE | Raster::DONTALLOCATE;
@@ -548,7 +564,7 @@ readNativeTexture(Stream *stream)
 	if((compression == 1 || compression == 3) &&
 	   width <= maxTex && height <= maxTex){
 		int any, smooth;
-		miniDXTAlphaFlags(compression, data, width, height, &any, &smooth);
+		dxtAlpha(compression, data, width, height, hdrAlpha, &any, &smooth);
 		int d = any ? 32 : 24;
 		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE;
 		Raster *raster = Raster::create(width, height, d, f);

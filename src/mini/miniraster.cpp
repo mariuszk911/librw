@@ -609,7 +609,7 @@ readNativeTexture(Stream *stream)
 
 	// Raster
 	format = stream->readU32();
-	stream->readI32();		// hasAlpha
+	int32 hdrAlpha = stream->readI32();	// the TXD's own alpha flag
 	width = stream->readU16();
 	height = stream->readU16();
 	depth = stream->readU8();
@@ -696,6 +696,14 @@ readNativeTexture(Stream *stream)
 	    (width <= miniCaps.maxTextureSize && height <= miniCaps.maxTextureSize))){
 		int any, smooth;
 		miniDXTAlphaFlags(compression, data, width, height, &any, &smooth);
+		// DXT1's three-colour mode gives index 3 transparent black, but
+		// encoders also use it for opaque black: the TXD's hasAlpha flag
+		// decides, as in librw's D3D loader. Without it the texture is
+		// opaque and those texels black (the 24-bit decode drops alpha).
+		if(compression == 1 && !hdrAlpha){
+			any = 0;
+			smooth = 0;
+		}
 		int d = any ? 32 : 24;
 		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE;
 		raster = Raster::create(width, height, d, f);
