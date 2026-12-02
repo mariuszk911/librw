@@ -154,6 +154,16 @@ gatherLights(Atomic *atomic, bool needDirs, LightInfo *out)
 // Geometry instancing (GL_STATIC_DRAW VBO + native-strip IBO)
 // ---------------------------------------------------------------------------
 
+// Instancing diagnostics (see rwogles2GetGeoStats).
+static RwOgles2GeoStats gGeoStats;
+
+extern "C" void
+rwogles2GetGeoStats(RwOgles2GeoStats *out)
+{
+	if(out)
+		*out = gGeoStats;
+}
+
 static void
 buildGeometryBuffers(Geometry *geo, InstanceDataHeader *header, bool includeSkin)
 {
@@ -195,6 +205,17 @@ buildGeometryBuffers(Geometry *geo, InstanceDataHeader *header, bool includeSkin
 		mask |= (1u << ATTRIB_WEIGHTS) | (1u << ATTRIB_INDICES);
 	}
 
+	// The attribute-pointer cache is keyed by VBO id only. A re-instance reuses
+	// the VBO id, so a changed layout (stride/attributes) would keep the old
+	// glVertexAttribPointer state and misread every vertex: drop the cache.
+	gGeoStats.instanced++;
+	if(header->vbo != 0){
+		gGeoStats.reinstanced++;
+		if(header->stride != stride || header->attribMask != mask)
+			gGeoStats.layoutChanged++;
+		invalidateAttribCache(header->vbo);
+	}
+
 	uint8 *vbuf = rwNewT(uint8, nVerts * stride, MEMDUR_EVENT | ID_GEOMETRY);
 	const V3d *pos = geo->morphTargets[0].vertices;
 	const V3d *nrm = hasNormals ? geo->morphTargets[0].normals : nil;
@@ -207,7 +228,6 @@ buildGeometryBuffers(Geometry *geo, InstanceDataHeader *header, bool includeSkin
 		fp[0] = pos[i].x;
 		fp[1] = pos[i].y;
 		fp[2] = pos[i].z;
-
 		if(col){
 			p[12] = col[i].red;
 			p[13] = col[i].green;
@@ -294,6 +314,8 @@ buildGeometryBuffers(Geometry *geo, InstanceDataHeader *header, bool includeSkin
 			if(v < minV) minV = v;
 			if(v > maxV) maxV = v;
 		}
+		if(mesh->numIndices > 0 && maxV >= nVerts)
+			gGeoStats.badIdx++;
 		if(mesh->numIndices > 0){
 			id->minVert = minV;
 			id->numVertices = (int32)(maxV - minV + 1);

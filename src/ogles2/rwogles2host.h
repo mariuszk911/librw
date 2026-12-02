@@ -66,6 +66,14 @@ typedef struct RwOgles2TexStats {
 } RwOgles2TexStats;
 void rwogles2GetTexStats(RwOgles2TexStats *out);
 
+/* Geometry instancing counters (always on). badIdx = meshes whose largest
+ * index is past the vertex count, layoutChanged = re-instances whose vertex
+ * layout differs from the previous instance of the same VBO. */
+typedef struct RwOgles2GeoStats {
+	unsigned int instanced, reinstanced, layoutChanged, badIdx;
+} RwOgles2GeoStats;
+void rwogles2GetGeoStats(RwOgles2GeoStats *out);
+
 void rwogles2StatsEnable(int on);
 void rwogles2GetFrameStats(RwOgles2Stats *out);
 
