@@ -36,7 +36,8 @@ void *rwogles2HostOpenFullscreen(int width, int height,
 void rwogles2HostCloseFullscreen(void *window);
 
 typedef struct RwOgles2Options {
-	int vsync;      /* OGLES2_CCT_VSYNC (default 0) */
+	int vsync;      /* OGLES2_CCT_VSYNC at context creation (default 0);
+	                 * rwogles2SetVsync() changes it at run time */
 	int depthBits;  /* OGLES2_CCT_DEPTH: 16 or 24 (default 16) */
 	int windowed;   /* open on Workbench screen */
 	int matfx;      /* single-pass MatFX ENVMAP reflection */
@@ -76,6 +77,12 @@ void rwogles2GetGeoStats(RwOgles2GeoStats *out);
 
 void rwogles2StatsEnable(int on);
 void rwogles2GetFrameStats(RwOgles2Stats *out);
+
+/* Wait for the vertical blank in aglSwapBuffers() or not. Applies to the live
+ * context at once (OGLES2_CCT_VSYNC via aglSetParams2) and is remembered for any
+ * context created later. Cheap to call every frame: an unchanged value is a
+ * no-op. */
+void rwogles2SetVsync(int on);
 
 /* Fullscreen backdrop Window * returned by OGLES2_CCT_PISTORM_GET_WINDOW. */
 void *rwogles2GetWindowHandle(void);

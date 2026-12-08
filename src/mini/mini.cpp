@@ -956,6 +956,29 @@ logMiniStatsWindow(void)
 	frames = sumDrawUs = sumCalls = sumVerts = sumMeshes = 0;
 }
 
+// mglEnableSync request: -1 = never set (keep the library default).
+static int miniVsyncWanted = -1;
+// What the live context was given; -1 = no context or not applied yet.
+static int miniVsyncApplied = -1;
+static int miniCtxLive = 0;
+
+static void
+miniApplyVsync(void)
+{
+	if(!miniCtxLive || miniVsyncWanted < 0 || miniVsyncApplied == miniVsyncWanted)
+		return;
+	mglEnableSync(miniVsyncWanted ? GL_TRUE : GL_FALSE);
+	miniVsyncApplied = miniVsyncWanted;
+	miniLog("mini: mglEnableSync(%d)", miniVsyncWanted);
+}
+
+extern "C" void
+rwminiSetVsync(int on)
+{
+	miniVsyncWanted = on ? 1 : 0;
+	miniApplyVsync();
+}
+
 void
 showRaster(Raster *raster, uint32 flags)
 {
@@ -967,7 +990,9 @@ showRaster(Raster *raster, uint32 flags)
 		logMiniStatsWindow();
 	}
 	// mglSwitchDisplay() unlocks the hardware and flips; re-lock afterwards so
-	// the next frame / any texture upload stays locked.
+	// the next frame / any texture upload stays locked. Whether the flip waits
+	// for the vertical blank is the library's call (rwminiSetVsync); `flags`
+	// cannot change it per frame.
 	mglSwitchDisplay();
 	miniLock();
 	// Safe now: the flip has completed, so instance data retired two frames
@@ -1494,6 +1519,10 @@ initMiniGL(void)
 		return 0;
 	}
 
+	miniCtxLive = 1;
+	miniVsyncApplied = -1;
+	miniApplyVsync();
+
 	miniLog("mini: GL_VERSION=%s", (const char*)glGetString(GL_VERSION));
 	// The renderer string identifies the direct-fetch backend (VideoCore.card
 	// 2.0 vs the 29.x fallback); a bring-up log is not complete without it.
@@ -1623,6 +1652,8 @@ static int
 termMiniGL(void)
 {
 	mglDeleteContext();
+	miniCtxLive = 0;
+	miniVsyncApplied = -1;
 	// No flip follows this teardown, so nothing would retire the queued
 	// instance buffers. Free both generations now, after the context is gone:
 	// otherwise a video-mode switch carries the old world's buffers alongside

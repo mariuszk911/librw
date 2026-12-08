@@ -86,6 +86,14 @@ void rwminiSetOptions(const RwMiniOptions *o);
 /* The options in effect (never nil). */
 const RwMiniOptions *rwminiGetOptions(void);
 
+/* Ask minigl.library to wait for the vertical blank on each flip
+ * (mglEnableSync). Applies to the live context at once and is remembered for
+ * the next one; an unchanged value is a no-op, so calling it every frame is
+ * cheap. Classic Warp3D MiniGL honours it on its double-buffered fullscreen
+ * path. The PiStorm3D library stores it without effect: there the buffer count
+ * decides vsync, and its default build is single-buffered with no VBL wait. */
+void rwminiSetVsync(int on);
+
 /* ---------------------------------------------------------------------------
  * Render statistics
  *

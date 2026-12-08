@@ -1009,6 +1009,7 @@ static bool  g_modeSwitch = false;	// engine restart for a mode change
 static bool  g_libOpen = false;
 static bool  g_inited = false;		// DEVICEINIT done, DEVICETERM not yet
 static bool  g_ctxOnWindow = false;	// g_ctx was created with CCT_WINDOW
+static int   g_vsyncApplied = -1;	// OGLES2_CCT_VSYNC g_ctx has; -1 = no context
 static void *g_fsWindow = NULL;		// host fullscreen window we render into
 static void *g_prevFsWindow = NULL;	// previous one, closed after retarget
 
@@ -1030,6 +1031,7 @@ destroyContext(void)
 		aglDestroyContext(g_ctx);
 		g_ctx = NULL;
 		g_ctxOnWindow = false;
+		g_vsyncApplied = -1;
 	}
 	g_window = NULL;
 	closeFullscreen(&g_fsWindow);
@@ -1140,6 +1142,23 @@ createOnModeID(ULONG depthBits, ULONG vsync, ULONG *err)
 	return ctx;
 }
 
+extern "C" void
+rwogles2SetVsync(int on)
+{
+	on = on ? 1 : 0;
+	// Remember it for the next context (a video-mode change can re-create it).
+	if(rwogles2GetOptions()->vsync != on){
+		RwOgles2Options o = *rwogles2GetOptions();
+		o.vsync = on;
+		rwogles2SetOptions(&o);
+	}
+	if(g_ctx == NULL || g_vsyncApplied == on)
+		return;
+	aglSetParamsTags2(OGLES2_CCT_VSYNC, (ULONG)on, TAG_DONE);
+	g_vsyncApplied = on;
+	ogles2Log("ogles2: vsync %s", on ? "on" : "off");
+}
+
 static int
 setupContext(void)
 {
@@ -1191,6 +1210,12 @@ setupContext(void)
 		aglMakeCurrent(g_ctx);
 		ogles2Log("ogles2: created context %p", g_ctx);
 	}
+
+	// A retargeted context keeps whatever vsync it had; state it every time so
+	// the context matches the current request.
+	aglSetParamsTags2(OGLES2_CCT_VSYNC, vsync, TAG_DONE);
+	g_vsyncApplied = vsync ? 1 : 0;
+	ogles2Log("ogles2: vsync %s", vsync ? "on" : "off");
 
 	g_fsWindow = newFs;
 	g_window = target;
