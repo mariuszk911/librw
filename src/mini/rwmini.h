@@ -116,6 +116,7 @@ struct MiniCaps
 	bool32 alphaTest;
 	bool32 texgen;
 	bool32 readback;	// glReadPixels
+	bool32 s3tc;		// GL_EXT_texture_compression_s3tc: glCompressedTexImage2D takes DXT
 };
 extern MiniCaps miniCaps;
 
