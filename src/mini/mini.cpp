@@ -710,6 +710,9 @@ getRenderState(int32 state)
 // Matrix helpers (column-major, as MiniGL expects)
 // ---------------------------------------------------------------------------
 
+static float32 miniWorldMV[16];
+static int miniWorldMVValid;
+
 void
 setWorldMatrix(Matrix *mat)
 {
@@ -748,11 +751,20 @@ setWorldMatrix(Matrix *mat)
 		mv[15] = 1.0f;
 
 		glLoadMatrixf(mv);
+		memcpy(miniWorldMV, mv, sizeof(miniWorldMV));
+		miniWorldMVValid = 1;
 		return;
 	}
+	miniWorldMVValid = 0;
 	RawMatrix raw;
 	convMatrix(&raw, mat);
 	glMultMatrixf((GLfloat*)&raw);
+}
+
+const float32*
+miniWorldModelView(void)
+{
+	return miniWorldMVValid ? miniWorldMV : nil;
 }
 
 static void
@@ -781,6 +793,26 @@ applyCameraMatrices(void)
 	mini2DDirty = 0;
 	setProjectionMatrix(mini3DProj);
 	setViewMatrix(mini3DView);
+}
+
+const float32*
+miniViewMatrix(void)
+{
+	return mini3DValid ? mini3DView : nil;
+}
+
+// GL carries a light position into eye space by the modelview in force at the
+// call, so the view matrix is loaded first: each directional is placed against
+// its world-space direction of travel (w 0). The caller reloads its world
+// matrix afterwards (setWorldMatrix).
+void
+miniSetGpuLightDirs(const float32 *dirs, int32 n)
+{
+	setViewMatrix(mini3DView);
+	for(int32 i = 0; i < n; i++){
+		GLfloat p[4] = { -dirs[i*3], -dirs[i*3+1], -dirs[i*3+2], 0.0f };
+		glLightfv(GL_LIGHT0 + i, GL_POSITION, p);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1518,6 +1550,9 @@ initMiniGL(void)
 		RWERROR((ERR_GENERAL, "mglCreateContext failed"));
 		return 0;
 	}
+	// Buffer-object names made before this context are not its own.
+	miniVboGeneration++;
+	miniVboAlive = 1;
 
 	miniCtxLive = 1;
 	miniVsyncApplied = -1;
@@ -1546,6 +1581,12 @@ initMiniGL(void)
 	miniLog("mini: caps probe ...");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &miniCaps.maxTextureSize);
 	miniLog("mini: maxTextureSize=%d", (int)miniCaps.maxTextureSize);
+	{
+		const char *ext = (const char*)glGetString(GL_EXTENSIONS);
+		miniCaps.s3tc = (ext != nil && strstr(ext, "GL_EXT_texture_compression_s3tc") != nil);
+		miniLog("mini: s3tc=%d, hardware DXT upload %s", (int)miniCaps.s3tc,
+		        (miniCaps.s3tc && rwminiGetOptions()->hwDxt) ? "ON" : "OFF");
+	}
 	miniCaps.clientArrays = 1;
 	{
 		GLint units = 1;
@@ -1651,6 +1692,8 @@ initMiniGL(void)
 static int
 termMiniGL(void)
 {
+	// The delete frees every buffer object with the context.
+	miniVboAlive = 0;
 	mglDeleteContext();
 	miniCtxLive = 0;
 	miniVsyncApplied = -1;

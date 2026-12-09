@@ -77,6 +77,13 @@ typedef struct RwMiniOptions {
 	 * large meshes draw faster without them (benchmark: Little Havana -22%).
 	 * 0 = off (every geometry uses windows). */
 	int lockWinMaxVerts;
+	/* Upload DXT1-5 texture blobs as they are (glCompressedTexImage2D) when
+	 * the library advertises GL_EXT_texture_compression_s3tc, instead of
+	 * decoding them on the CPU. */
+	int hwDxt;
+	/* Light MatFX geometry (the vehicle bodies) and its env-map pass on the
+	 * GPU, as other lit geometry is, instead of on the CPU. */
+	int gpuMatfx;
 } RwMiniOptions;
 
 /* Install the host's options (copied). Pass nil to restore the defaults. Must

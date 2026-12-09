@@ -116,6 +116,7 @@ struct MiniCaps
 	bool32 alphaTest;
 	bool32 texgen;
 	bool32 readback;	// glReadPixels
+	bool32 s3tc;		// GL_EXT_texture_compression_s3tc: glCompressedTexImage2D takes DXT
 };
 extern MiniCaps miniCaps;
 
@@ -210,6 +211,25 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 	// interleaved layout. Built lazily by the instance callback and only for
 	// unskinned geometry with directFetch + vertexArrays on. nil = native path.
 	uint8 *leBuffer;
+	// Buffer objects for unlit geometry: vertexBuffer and indexBuffer uploaded
+	// once, drawn from the library's GPU copies. vboGen is the context
+	// generation the names belong to (miniVboGeneration); vboDirty asks for a
+	// re-upload after a re-instance. 0 = none yet.
+	uint32 vbo, ibo;
+	uint32 vboGen;
+	uint32 vboDirty;
+	// GPU-lit geometry: its normals as a third buffer object (nbo), uploaded
+	// when nboDirty, like the vertex buffer.
+	uint32 nbo;
+	uint32 nboDirty;
+	// GPU-lit prelit geometry: its baked colours (geo->colors) as a fourth
+	// buffer object (cbo), uploaded when cboDirty.
+	uint32 cbo;
+	uint32 cboDirty;
+	// Skinned geometry on the GPU: its weights, then its bone indices, as a
+	// fifth buffer object (skbo), uploaded when skboDirty.
+	uint32 skbo;
+	uint32 skboDirty;
 };
 
 class ObjPipeline : public rw::ObjPipeline
@@ -258,6 +278,14 @@ void miniRetireDeferredFrees(void);
 // Every client-array path that is not feeding a direct-fetch buffer must call
 // miniSetDirectArrays(0): the state is global and leaks between draws.
 void miniSetDirectArrays(int on);
+// Buffer objects belong to one context: miniVboGeneration counts the contexts
+// made (mini.cpp), miniVboAlive is 1 while one exists.
+extern uint32 miniVboGeneration;
+extern int miniVboAlive;
+// GPU lighting (mini.cpp): the camera's view matrix while a 3D camera is set
+// (else nil), and the directional lights' world-space directions set under it.
+const float32 *miniViewMatrix(void);
+void miniSetGpuLightDirs(const float32 *dirs, int32 n);
 // Forget the cached direct-fetch state (new context, unknown default).
 void miniResetDirectArrays(void);
 // Cached glEnableClientState/glDisableClientState for vertex/color/texcoord
@@ -266,6 +294,9 @@ void miniSetClientArrays(int pos, int col, int tex);
 void miniResetClientArrays(void);
 // Cached glMatrixMode so consecutive 3D atomics skip redundant mode switches.
 void miniSetMatrixMode(uint32 mode);
+// The modelview setWorldMatrix last loaded (column-major), nil when it
+// multiplied instead of loading.
+const float32 *miniWorldModelView(void);
 
 // Cached fixed-function state. The renderCBs toggle per-material alpha blending
 // thousands of times a frame, and the engine sets blend/cull far more often than

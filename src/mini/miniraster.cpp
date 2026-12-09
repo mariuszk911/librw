@@ -686,6 +686,63 @@ readNativeTexture(Stream *stream)
 		}
 	}
 
+	// Hardware DXT (GL_EXT_texture_compression_s3tc): the
+	// blocks go to glCompressedTexImage2D as the TXD stores them -- no CPU decode,
+	// no RGBA8 copy, 0.5 (DXT1) or 1 byte per texel. DXT2 and DXT4 are uploaded
+	// as DXT3 and DXT5, as the CPU path below decodes them. Raster format and
+	// alpha flags as in the fused path.
+	if(compression >= 1 && compression <= 5 && miniCaps.s3tc && rwminiGetOptions()->hwDxt &&
+	   (miniCaps.maxTextureSize <= 0 ||
+	    (width <= miniCaps.maxTextureSize && height <= miniCaps.maxTextureSize))){
+		int dxt = compression == 2 ? 3 : (compression == 4 ? 5 : compression);
+		int any, smooth;
+		miniDXTAlphaFlags(dxt, data, width, height, &any, &smooth);
+		if(dxt == 1 && !hdrAlpha){
+			any = 0;
+			smooth = 0;
+		}
+		GLenum glfmt = dxt == 5 ? GL_COMPRESSED_RGBA_S3TC_DXT5_EXT :
+		               dxt == 3 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT :
+		               any ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT : GL_COMPRESSED_RGB_S3TC_DXT1_EXT;
+		uint32 size = (uint32)(dxt == 1 ? 8 : 16) * (uint32)(width/4) * (uint32)(height/4);
+		int d = any ? 32 : 24;
+		int f = (any ? Raster::C8888 : Raster::C888) | Raster::TEXTURE;
+		raster = Raster::create(width, height, d, f);
+		if(raster != nil){
+			MiniRaster *ras = GETMINIRASTEREXT(raster);
+			ras->hasAlpha = any;
+			ras->hasSmoothAlpha = smooth;
+			glBindTexture(GL_TEXTURE_2D, ras->texid);
+			glCompressedTexImage2D(GL_TEXTURE_2D, 0, glfmt, width, height, 0,
+			                       (GLsizei)size, data);
+			{
+				static int saidError;
+				GLenum err = glGetError();
+				if(err != GL_NO_ERROR && !saidError++)
+					miniLog("mini: glCompressedTexImage2D %dx%d DXT%d: GL error 0x%x",
+					        (int)width, (int)height, dxt, (unsigned)err);
+			}
+			ras->hasStorage = 1;
+			// The parameters rasterUnlock re-applies after a storage-defining upload.
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+			ras->filterMode = 0;
+			ras->addressU = 0;
+			ras->addressV = 0;
+			restoreTextureBinding();
+		}
+		if(data != zeroCopy)
+			rwFree(data);
+		if(raster == nil){
+			tex->destroy();
+			return nil;
+		}
+		tex->raster = raster;
+		return tex;
+	}
+
 	// Fused DXT1/DXT3 path (99.9% of the stock assets): pick C888/C8888 from
 	// the block alpha probe, decode straight into the raster staging buffer and
 	// skip the 32-bit Image, the two alpha scans and rasterFromImage entirely.
