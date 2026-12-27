@@ -1546,6 +1546,12 @@ initMiniGL(void)
 	miniLog("mini: caps probe ...");
 	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &miniCaps.maxTextureSize);
 	miniLog("mini: maxTextureSize=%d", (int)miniCaps.maxTextureSize);
+	{
+		const char *ext = (const char*)glGetString(GL_EXTENSIONS);
+		miniCaps.s3tc = (ext != nil && strstr(ext, "GL_EXT_texture_compression_s3tc") != nil);
+		miniLog("mini: s3tc=%d, hardware DXT upload %s", (int)miniCaps.s3tc,
+		        (miniCaps.s3tc && rwminiGetOptions()->hwDxt) ? "ON" : "OFF");
+	}
 	miniCaps.clientArrays = 1;
 	{
 		GLint units = 1;
