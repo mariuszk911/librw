@@ -154,6 +154,9 @@ miniRetireDeferredFrees(void)
 	deferCount[deferGen] = 0;
 }
 
+uint32 miniVboGeneration;
+int miniVboAlive;
+
 void
 freeInstanceData(Geometry *geometry)
 {
@@ -162,6 +165,15 @@ freeInstanceData(Geometry *geometry)
 		return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
 	geometry->instData = nil;
+	// The library keeps a buffer's GPU copies until the frames reading them
+	// have rendered, so the names can go at once. Names from an earlier
+	// context went with it.
+	if(miniVboAlive && header->vboGen == miniVboGeneration){
+		GLuint names[5] = { (GLuint)header->vbo, (GLuint)header->ibo, (GLuint)header->nbo,
+		                    (GLuint)header->cbo, (GLuint)header->skbo };
+		if(names[0] || names[1] || names[2] || names[3] || names[4])
+			glDeleteBuffers(5, names);
+	}
 	miniDeferFree(header->indexBuffer);
 	miniDeferFree(header->vertexBuffer);
 	miniDeferFree(header->leBuffer);
@@ -471,6 +483,12 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	// valid direct-fetch buffer.
 	header->leBuffer = nil;
 	header->lockWindows = nil;
+	header->vbo = header->ibo = header->nbo = header->cbo = header->skbo = 0;
+	header->vboGen = 0;
+	header->vboDirty = 0;
+	header->nboDirty = 0;
+	header->cboDirty = 0;
+	header->skboDirty = 0;
 
 	header->serialNumber = meshh->serialNum;
 	header->numMeshes = meshh->numMeshes;
@@ -688,8 +706,10 @@ ensureAtomicLitColors(Atomic *atomic, uint32 n)
 // GTA's dynamic point lights go through the ambient/directional colours
 // (CPointLights -> SetAmbientAndDirectionalColours), not RpLight locals, so the
 // point/spot terms of the GL3 shader are intentionally not implemented.
+// modelSpace: the CPU path's directions, M^T*d; otherwise world space, for GL
+// lights set under the view matrix (miniSetGpuLightDirs).
 static bool
-gatherMiniLights(Atomic *atomic, bool needDirs, MiniLightState *ls)
+gatherMiniLights(Atomic *atomic, bool needDirs, bool modelSpace, MiniLightState *ls)
 {
 	ls->ambR = 0.0f;
 	ls->ambG = 0.0f;
@@ -732,9 +752,15 @@ gatherMiniLights(Atomic *atomic, bool needDirs, MiniLightState *ls)
 	for(int32 i = 0; i < n; i++){
 		Light *l = lightData.directionals[i];
 		V3d d = l->getFrame()->getLTM()->at;	// unit length, world space
-		ls->dir[nd].dx = ltm->right.x*d.x + ltm->right.y*d.y + ltm->right.z*d.z;
-		ls->dir[nd].dy = ltm->up.x*d.x    + ltm->up.y*d.y    + ltm->up.z*d.z;
-		ls->dir[nd].dz = ltm->at.x*d.x    + ltm->at.y*d.y    + ltm->at.z*d.z;
+		if(modelSpace){
+			ls->dir[nd].dx = ltm->right.x*d.x + ltm->right.y*d.y + ltm->right.z*d.z;
+			ls->dir[nd].dy = ltm->up.x*d.x    + ltm->up.y*d.y    + ltm->up.z*d.z;
+			ls->dir[nd].dz = ltm->at.x*d.x    + ltm->at.y*d.y    + ltm->at.z*d.z;
+		}else{
+			ls->dir[nd].dx = d.x;
+			ls->dir[nd].dy = d.y;
+			ls->dir[nd].dz = d.z;
+		}
 		ls->dir[nd].r = l->color.red;
 		ls->dir[nd].g = l->color.green;
 		ls->dir[nd].b = l->color.blue;
@@ -1012,6 +1038,11 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 				geo->texCoords[n], header->totalNumVertex, a->stride);
 		}
 	}
+
+	// The vertex buffer changed in place: its buffer object is re-uploaded at
+	// the next draw.
+	if(reinstance)
+		header->vboDirty = header->nboDirty = header->cboDirty = header->skboDirty = 1;
 
 	// Direct fetch: build/refill the linear buffer after the native arrays are
 	// current. Only LOCKVERTICES/LOCKTEXCOORDS can invalidate it -- it holds
@@ -1291,8 +1322,365 @@ arraySkinPosEnsure(uint32 numVerts)
 	return arraySkinPos;
 }
 
+// The geometry's vertex and index buffers as buffer objects: made at its first
+// unlit draw in this context, re-uploaded after a re-instance. 0 when they
+// cannot be had; the draw then takes the client arrays.
+static int
+miniEnsureVbo(InstanceDataHeader *header, uint32 stride)
+{
+	if(!miniVboAlive || header->totalNumVertex == 0 || header->totalNumIndex == 0)
+		return 0;
+	if(header->vboGen != miniVboGeneration){
+		GLuint names[5] = { 0, 0, 0, 0, 0 };
+		glGenBuffers(5, names);
+		if(names[0] == 0 || names[1] == 0 || names[2] == 0 || names[3] == 0 || names[4] == 0)
+			return 0;
+		header->vbo = names[0];
+		header->ibo = names[1];
+		header->nbo = names[2];
+		header->cbo = names[3];
+		header->skbo = names[4];
+		header->vboGen = miniVboGeneration;
+		header->vboDirty = 1;
+		header->nboDirty = 1;
+		header->cboDirty = 1;
+		header->skboDirty = 1;
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, header->ibo);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(header->totalNumIndex*2),
+		             header->indexBuffer, GL_STATIC_DRAW);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	}
+	if(header->vboDirty){
+		glBindBuffer(GL_ARRAY_BUFFER, header->vbo);
+		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(header->totalNumVertex*stride),
+		             header->vertexBuffer, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		header->vboDirty = 0;
+	}
+	return 1;
+}
+
+// A GPU-lit geometry's normals (3 floats a vertex) into its third buffer
+// object, after miniEnsureVbo. 0 when it has none.
+static int
+miniEnsureNbo(Geometry *geo, InstanceDataHeader *header)
+{
+	if(geo->morphTargets == nil || geo->morphTargets[0].normals == nil ||
+	   header->vboGen != miniVboGeneration)
+		return 0;
+	if(header->nboDirty){
+		glBindBuffer(GL_ARRAY_BUFFER, header->nbo);
+		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(header->totalNumVertex*12),
+		             geo->morphTargets[0].normals, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		header->nboDirty = 0;
+	}
+	return 1;
+}
+
+// A GPU-lit prelit geometry's baked colours (RGBA bytes) into its fourth
+// buffer object, after miniEnsureVbo.
+static int
+miniEnsureCbo(Geometry *geo, InstanceDataHeader *header)
+{
+	if(geo->colors == nil || header->vboGen != miniVboGeneration)
+		return 0;
+	if(header->cboDirty){
+		glBindBuffer(GL_ARRAY_BUFFER, header->cbo);
+		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(header->totalNumVertex*4),
+		             geo->colors, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		header->cboDirty = 0;
+	}
+	return 1;
+}
+
+// GL lighting reads a normal array, which prelit geometry without normals
+// lacks: one shared buffer of (0,0,1), grown to the largest such geometry.
+// No light is enabled for those draws, so the value never reaches a colour.
+static struct { uint32 gen, name, verts; } flatNbo;
+
+static uint32
+miniFlatNormals(uint32 numVerts)
+{
+	if(flatNbo.gen != miniVboGeneration){
+		flatNbo.gen = miniVboGeneration;
+		flatNbo.name = flatNbo.verts = 0;
+	}
+	if(flatNbo.name == 0){
+		GLuint name = 0;
+		glGenBuffers(1, &name);
+		flatNbo.name = name;
+	}
+	if(flatNbo.name != 0 && numVerts > flatNbo.verts){
+		uint32 n = 4096;
+		while(n < numVerts)
+			n <<= 1;
+		float32 *f = rwNewT(float32, n*3, MEMDUR_FUNCTION);
+		if(f == nil)
+			return 0;
+		for(uint32 i = 0; i < n; i++){
+			f[i*3] = 0.0f; f[i*3+1] = 0.0f; f[i*3+2] = 1.0f;
+		}
+		glBindBuffer(GL_ARRAY_BUFFER, flatNbo.name);
+		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n*12), f, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		rwFree(f);
+		flatNbo.verts = n;
+	}
+	return flatNbo.name;
+}
+
+// Prelit geometry GL can light: it has baked colours, and since a lit vertex
+// takes the material's alpha, no mesh may carry vertex alpha.
+static bool
+prelitGpuLightable(Geometry *geo, InstanceDataHeader *header)
+{
+	if(geo->colors == nil)
+		return false;
+	InstanceData *inst = header->inst;
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
+		if(inst->vertexAlpha)
+			return false;
+	}
+	return true;
+}
+
+// drawIndexedChunks for the bound element buffer: `offset` is the mesh's byte
+// offset in it. The same chunk lengths, so a draw the library gathers instead
+// stays inside its scratch.
 static void
-defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
+drawIndexedChunksVbo(uint32 primType, uint32 offset, int32 numIndex)
+{
+	int prof = miniStatsEnabled;
+	if(primType == GL_TRIANGLE_STRIP){
+		int32 start = 0;
+		while(start < numIndex){
+			int32 cnt = miniStripChunkLen(numIndex, start);
+			glDrawElements(primType, (GLsizei)cnt, GL_UNSIGNED_SHORT,
+			               (const GLvoid*)(size_t)(offset + (uint32)start*2));
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
+			if(start + cnt >= numIndex) break;
+			start += cnt - 2;
+		}
+	}else{
+		for(int32 first = 0; first < numIndex; ){
+			int32 cnt = miniTriChunkLen(numIndex, first);
+			if(cnt < 3) break;
+			glDrawElements(primType, (GLsizei)cnt, GL_UNSIGNED_SHORT,
+			               (const GLvoid*)(size_t)(offset + (uint32)first*2));
+			if(prof){
+				miniRenderStats.cur.chunks++;
+				miniRenderStats.cur.verts += (unsigned int)cnt;
+			}
+			first += cnt;
+		}
+	}
+}
+
+// GPU lighting for LIGHT geometry: the engine's directionals become GL
+// directional lights and MiniGL lights every vertex in its shaders -- GL3's
+// clamp(base + ambient + sum(dir)) * matColor, except that GL clamps after the
+// material multiply. Not prelit: the ambient is the light-model ambient, the
+// material colour GL's ambient and diffuse. Prelit: colour material tracks the
+// AMBIENT with the light-model ambient set to matColor, so the baked colour
+// comes out base * matColor, and the emission is ambient * matColor. State is
+// set only when it changes, the positions whenever the view matrix or a
+// direction does.
+static struct {
+	uint32  gen;
+	int32   numDir, enabled;
+	uint32  inited;                 // lights whose ambient and specular are 0
+	int32   matInit;                // material specular is 0
+	int32   cmInit;                 // colour material tracks the ambient
+	float32 lmAmb[3], emi[3];
+	float32 col[MINI_MAX_DIR_LIGHTS*3];
+	float32 dir[MINI_MAX_DIR_LIGHTS*3];
+	float32 view[16];
+} gpuLight;
+
+static bool
+miniApplyGpuLights(const MiniLightState *ls, Matrix *ltm)
+{
+	static const GLfloat zero[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	const float32 *view = miniViewMatrix();
+	float32 dirs[MINI_MAX_DIR_LIGHTS*3];
+	int32 n = ls->numDir, i;
+	bool move;
+
+	if(view == nil)
+		return false;
+	if(gpuLight.gen != miniVboGeneration){
+		memset(&gpuLight, 0, sizeof(gpuLight));
+		gpuLight.gen = miniVboGeneration;
+		gpuLight.numDir = -1;
+		gpuLight.lmAmb[0] = -1.0f;
+		gpuLight.emi[0] = -1.0f;
+	}
+	for(i = 0; i < n; i++){
+		const MiniDirLight *l = &ls->dir[i];
+		float32 *c = &gpuLight.col[i*3];
+		if(!(gpuLight.inited & (1u << i))){
+			glLightfv(GL_LIGHT0 + i, GL_AMBIENT, zero);
+			glLightfv(GL_LIGHT0 + i, GL_SPECULAR, zero);
+			gpuLight.inited |= 1u << i;
+			c[0] = -1.0f;
+		}
+		if(l->r != c[0] || l->g != c[1] || l->b != c[2]){
+			GLfloat d[4] = { l->r, l->g, l->b, 1.0f };
+			glLightfv(GL_LIGHT0 + i, GL_DIFFUSE, d);
+			c[0] = l->r; c[1] = l->g; c[2] = l->b;
+		}
+		dirs[i*3] = l->dx; dirs[i*3+1] = l->dy; dirs[i*3+2] = l->dz;
+	}
+	move = n != gpuLight.numDir ||
+	       memcmp(view, gpuLight.view, sizeof(gpuLight.view)) != 0 ||
+	       memcmp(dirs, gpuLight.dir, n*3*sizeof(float32)) != 0;
+	if(move){
+		miniSetGpuLightDirs(dirs, n);
+		memcpy(gpuLight.dir, dirs, n*3*sizeof(float32));
+		memcpy(gpuLight.view, view, sizeof(gpuLight.view));
+		gpuLight.numDir = n;
+		setWorldMatrix(ltm);
+	}
+	for(i = n; i < gpuLight.enabled; i++)
+		glDisable(GL_LIGHT0 + i);
+	for(i = gpuLight.enabled; i < n; i++)
+		glEnable(GL_LIGHT0 + i);
+	gpuLight.enabled = n;
+	if(!gpuLight.matInit){
+		glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, zero);
+		gpuLight.matInit = 1;
+	}
+	return true;
+}
+
+static void
+gpuLightModelAmbient(float32 r, float32 g, float32 b)
+{
+	if(r != gpuLight.lmAmb[0] || g != gpuLight.lmAmb[1] || b != gpuLight.lmAmb[2]){
+		GLfloat a[4] = { r, g, b, 1.0f };
+		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, a);
+		gpuLight.lmAmb[0] = r; gpuLight.lmAmb[1] = g; gpuLight.lmAmb[2] = b;
+	}
+}
+
+static void
+gpuEmission(float32 r, float32 g, float32 b)
+{
+	if(r != gpuLight.emi[0] || g != gpuLight.emi[1] || b != gpuLight.emi[2]){
+		GLfloat e[4] = { r, g, b, 1.0f };
+		glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, e);
+		gpuLight.emi[0] = r; gpuLight.emi[1] = g; gpuLight.emi[2] = b;
+	}
+}
+
+// One GPU-lit atomic: positions and s,t from its vertex buffer object, normals
+// from its third, indices from its element buffer, GL lighting on. Prelit: the
+// baked colours from its fourth as the tracked ambient, the shared flat
+// normals when it has none. false when any of that cannot be had; the caller
+// then lights it on the CPU.
+static bool
+miniDrawGpuLit(Atomic *atomic, InstanceDataHeader *header, uint32 flags, uint32 stride,
+               uint32 posOff, uint32 texOff, bool hasTex, bool prelit, int prof)
+{
+	Geometry *geo = atomic->geometry;
+	bool hasNormals = geo->morphTargets != nil && geo->morphTargets[0].normals != nil;
+	uint32 nbo;
+	MiniLightState ls;
+
+	if(!prelit && !hasNormals)
+		return false;
+	if(!gatherMiniLights(atomic, hasNormals, false, &ls))
+		return false;
+	// Colour material takes MiniGL's one-light shaders, which light the first
+	// enabled light only.
+	if(prelit && ls.numDir > 1)
+		return false;
+	if(!miniEnsureVbo(header, stride) || (prelit && !miniEnsureCbo(geo, header)))
+		return false;
+	nbo = hasNormals ? (miniEnsureNbo(geo, header) ? header->nbo : 0)
+	                 : miniFlatNormals(header->totalNumVertex);
+	if(nbo == 0)
+		return false;
+	if(!miniApplyGpuLights(&ls, atomic->getFrame()->getLTM()))
+		return false;
+
+	glEnable(GL_LIGHTING);
+	if(prelit){
+		if(!gpuLight.cmInit){
+			glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT);
+			gpuLight.cmInit = 1;
+		}
+		glEnable(GL_COLOR_MATERIAL);
+	}else{
+		gpuLightModelAmbient(ls.ambR, ls.ambG, ls.ambB);
+		gpuEmission(0.0f, 0.0f, 0.0f);
+	}
+	miniSetDirectArrays(0);
+	miniSetClientArrays(1, prelit, hasTex);
+	glEnableClientState(GL_NORMAL_ARRAY);
+	glBindBuffer(GL_ARRAY_BUFFER, header->vbo);
+	glVertexPointer(3, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)posOff);
+	if(hasTex)
+		glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)texOff);
+	if(prelit){
+		glBindBuffer(GL_ARRAY_BUFFER, header->cbo);
+		glColorPointer(4, GL_UNSIGNED_BYTE, 4, (const GLvoid*)0);
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, nbo);
+	glNormalPointer(GL_FLOAT, 12, (const GLvoid*)0);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, header->ibo);
+
+	InstanceData *inst = header->inst;
+	Texture *lastTex = (Texture*)1;	// sentinel != any texture, incl. nil
+	uint32 lastMat = 0;
+	bool haveMat = false;
+	int32 lastBlend = -1;
+	for(int32 n = header->numMeshes; n > 0; n--, inst++){
+		Material *m = inst->material;
+		// Prelit keeps the baked alpha (opaque here), never the material's.
+		uint32 mc = materialPackedRGBA(flags, m->color) | (prelit ? 0xFFu : 0u);
+		if(!haveMat || mc != lastMat){
+			GLfloat c[4] = { (GLfloat)(mc >> 24) / 255.0f, (GLfloat)((mc >> 16) & 0xFF) / 255.0f,
+			                 (GLfloat)((mc >> 8) & 0xFF) / 255.0f, (GLfloat)(mc & 0xFF) / 255.0f };
+			if(prelit){
+				gpuLightModelAmbient(c[0], c[1], c[2]);
+				gpuEmission(ls.ambR*c[0], ls.ambG*c[1], ls.ambB*c[2]);
+			}
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, c);
+			lastMat = mc;
+			haveMat = true;
+		}
+		if(m->texture != lastTex){
+			setTexture(0, m->texture);
+			lastTex = m->texture;
+			texUniqRecordTex(m->texture);
+		}
+		int32 blend = meshNeedsBlend(inst, m) ? 1 : 0;
+		if(blend != lastBlend){
+			setBlendEnabled(blend);
+			lastBlend = blend;
+		}
+		drawIndexedChunksVbo(header->primType, inst->offset, (int32)inst->numIndex);
+		if(prof)
+			miniRenderStats.cur.drawCalls++;
+	}
+
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	if(prelit)
+		glDisable(GL_COLOR_MATERIAL);
+	glDisable(GL_LIGHTING);
+	return true;
+}
+
+static void
+defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header, bool allowGpuLit)
 {
 	Geometry *geo = atomic->geometry;
 	uint32 flags = geo->flags;
@@ -1333,13 +1721,25 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	bool isLit = geoNeedsLitColor(flags);
 	bool needsColor = isPrelit || isLit;
 	bool useArrays = rwminiGetOptions()->vertexArrays && arrayGeometryFits(header);
+
+	// LIGHT geometry is lit by MiniGL on the GPU, drawn from buffer objects:
+	// prelit geometry adds its baked colour as the colour-material ambient
+	// when prelitGpuLightable. MatFX reads the CPU-lit colour back (allowGpuLit
+	// false), so it keeps the CPU path below, as does everything declined.
+	if(allowGpuLit && isLit && useArrays &&
+	   (!isPrelit || prelitGpuLightable(geo, header)) &&
+	   miniDrawGpuLit(atomic, header, flags, stride, posOff, texOff, hasTex, isPrelit, prof)){
+		if(prof)
+			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
+		return;
+	}
 	MiniLightState ls;
 	bool storeColors = false;
 	uint32 litH = 0;
 
 	if(isLit){
 		bool needDirs = geo->morphTargets != nil && geo->morphTargets[0].normals != nil;
-		if(!gatherMiniLights(atomic, needDirs, &ls)){
+		if(!gatherMiniLights(atomic, needDirs, true, &ls)){
 			// No world: keep the opaque white baseline rather than black.
 			isLit = false;
 		}else{
@@ -1378,7 +1778,9 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 	// stride 4). Keep direct-fetch (leBuffer) on the deferred-free vertexBuffer
 	// because Atomic::destroy frees litColors immediately while a pipelined
 	// direct-fetch control list may still reference it.
-	bool useLe = useArrays && header->leBuffer != nil;
+	// Unlit geometry goes the buffer-object way below; the direct-fetch buffer
+	// serves only CPU-lit geometry, whose colours change per mesh.
+	bool useLe = useArrays && header->leBuffer != nil && isLit;
 	bool directLitColors = useArrays && !useLe && isLit &&
 	                       !(flags & Geometry::MODULATE) &&
 	                       atomic->litColors != nil;
@@ -1421,20 +1823,37 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// colour slot stays interleaved in the native buffer because CPU
 		// lighting still writes there. Any array path that is not feeding an
 		// LE buffer must switch the global state back off.
+		// Unlit geometry from buffer objects: the library draws it from its GPU
+		// copies, no gather. Lit colours are rewritten per mesh
+		// (storeLitColors), so lit geometry keeps the client arrays. The
+		// pointers become offsets into the bound buffer; the bindings are
+		// cleared again, since Im2D/Im3D pass client pointers and indices.
+		bool useVbo = !useLe && !isLit && miniEnsureVbo(header, stride);
 		uint8 *posSrc = useLe ? header->leBuffer : vb + posOff;
 		uint8 *texSrc = useLe ? header->leBuffer + MINI_LE_TEXOFF : vb + texOff;
 		GLsizei posStride = useLe ? (GLsizei)MINI_LE_STRIDE : (GLsizei)stride;
 		miniSetDirectArrays(useLe);
 		miniSetClientArrays(1, needsColor && hasCol, hasTex);
-		glVertexPointer(3, GL_FLOAT, posStride, posSrc);
-		if(needsColor && hasCol){
-			if(directLitColors)
-				glColorPointer(4, GL_UNSIGNED_BYTE, 4, atomic->litColors);
-			else
-				glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
+		if(useVbo){
+			glBindBuffer(GL_ARRAY_BUFFER, header->vbo);
+			glVertexPointer(3, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)posOff);
+			if(needsColor && hasCol)
+				glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, (const GLvoid*)(size_t)colOff);
+			if(hasTex)
+				glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)texOff);
+			glBindBuffer(GL_ARRAY_BUFFER, 0);
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, header->ibo);
+		}else{
+			glVertexPointer(3, GL_FLOAT, posStride, posSrc);
+			if(needsColor && hasCol){
+				if(directLitColors)
+					glColorPointer(4, GL_UNSIGNED_BYTE, 4, atomic->litColors);
+				else
+					glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, vb + colOff);
+			}
+			if(hasTex)
+				glTexCoordPointer(2, GL_FLOAT, posStride, texSrc);
 		}
-		if(hasTex)
-			glTexCoordPointer(2, GL_FLOAT, posStride, texSrc);
 
 		// RwMiniOptions::lockWin submits each GL_TRIANGLES draw as locked
 		// <=1024-vertex windows (drawLockedWindows), so it manages its own locks;
@@ -1450,8 +1869,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 		// pipeline is disabled (GL_INVALID_OPERATION), which would also make the
 		// paired glUnlockArrays error on a range that was never locked.
 		int lockWin = rwminiGetOptions()->lockWin && rwminiGetOptions()->lockArrays && !useLe &&
-		              !geoUnwindowed(header->totalNumVertex);
-		int doLock = !lockWin && rwminiGetOptions()->lockArrays && !useLe;
+		              !useVbo && !geoUnwindowed(header->totalNumVertex);
+		int doLock = !lockWin && rwminiGetOptions()->lockArrays && !useLe && !useVbo;
 		if(doLock)
 			glLockArrays(0, (GLsizei)header->totalNumVertex);
 
@@ -1486,7 +1905,9 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 			const uint16 *idx = (uint16*)header->indexBuffer + ainst->offset/2;
 			if(isLit && storeColors)
 				storeLitColors(vb, colOff, stride, atomic->litColors, ainst, mc, isPrelit);
-			if(lockWin && header->primType == GL_TRIANGLES)
+			if(useVbo)
+				drawIndexedChunksVbo(header->primType, ainst->offset, (int32)ainst->numIndex);
+			else if(lockWin && header->primType == GL_TRIANGLES)
 				drawMeshLocked(header, ainst, idx);
 			else
 				drawIndexedChunks(header->primType, idx, (int32)ainst->numIndex);
@@ -1497,6 +1918,8 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 
 		if(doLock)
 			glUnlockArrays();
+		if(useVbo)
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
 		if(prof)
 			miniRenderStats.cur.drawUs += rwminiHostMicros() - t0;
@@ -1560,7 +1983,7 @@ defaultRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 void
 defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 {
-	defaultRenderCBImpl(atomic, header);
+	defaultRenderCBImpl(atomic, header, true);
 }
 
 ObjPipeline*
@@ -1603,8 +2026,127 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 	defaultInstanceCB(geo, header, reinstance);
 }
 
+// Skinned geometry on the GPU (GL_ARB_matrix_palette): its weights, then its
+// bone indices, into its fifth buffer object.
+static int
+miniEnsureSkinBo(InstanceDataHeader *header, Skin *skin)
+{
+	uint32 n = header->totalNumVertex;
+
+	if(header->vboGen != miniVboGeneration || skin->weights == nil || skin->indices == nil)
+		return 0;
+	if(header->skboDirty){
+		uint8 *tmp = (uint8*)malloc((size_t)n*20);
+		if(tmp == nil)
+			return 0;
+		memcpy(tmp, skin->weights, (size_t)n*16);
+		memcpy(tmp + (size_t)n*16, skin->indices, (size_t)n*4);
+		glBindBuffer(GL_ARRAY_BUFFER, header->skbo);
+		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n*20), tmp, GL_STATIC_DRAW);
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		free(tmp);
+		header->skboDirty = 0;
+	}
+	return 1;
+}
+
+// One skinned atomic blended by MiniGL: the bind pose, colours and s,t from its
+// vertex buffer object, weights and bone indices from its fifth, and bone i's
+// modelview x skin matrix as palette matrix i. false when any of that cannot
+// be had; the caller then skins on the CPU.
+static bool
+miniDrawSkinGpu(Atomic *atomic, InstanceDataHeader *header, Skin *skin, const MiniMat *skinMats,
+                int32 nBones, uint32 flags, uint32 stride, uint32 posOff, uint32 colOff,
+                uint32 texOff, bool useCol, bool hasTex, int prof)
+{
+	const float32 *mv = miniWorldModelView();
+	uint32 n = header->totalNumVertex;
+
+	if(mv == nil || !miniEnsureVbo(header, stride) || !miniEnsureSkinBo(header, skin))
+		return false;
+
+	miniSetMatrixMode(GL_MATRIX_PALETTE_ARB);
+	for(int32 i = 0; i < nBones; i++){
+		const MiniMat *s = &skinMats[i];
+		float32 p[16];
+		for(int r = 0; r < 3; r++){
+			p[r]      = mv[r]*s->r[0] + mv[4+r]*s->r[1] + mv[8+r]*s->r[2];
+			p[4 + r]  = mv[r]*s->u[0] + mv[4+r]*s->u[1] + mv[8+r]*s->u[2];
+			p[8 + r]  = mv[r]*s->a[0] + mv[4+r]*s->a[1] + mv[8+r]*s->a[2];
+			p[12 + r] = mv[r]*s->p[0] + mv[4+r]*s->p[1] + mv[8+r]*s->p[2] + mv[12+r];
+		}
+		p[3] = p[7] = p[11] = 0.0f;
+		p[15] = 1.0f;
+		glCurrentPaletteMatrixARB(i);
+		glLoadMatrixf(p);
+	}
+	miniSetMatrixMode(GL_MODELVIEW);
+
+	glEnable(GL_VERTEX_BLEND_ARB);
+	glEnable(GL_MATRIX_PALETTE_ARB);
+	glVertexBlendARB(4);
+	miniSetDirectArrays(0);
+	miniSetClientArrays(1, useCol, hasTex);
+	glEnableClientState(GL_WEIGHT_ARRAY_ARB);
+	glEnableClientState(GL_MATRIX_INDEX_ARRAY_ARB);
+	glBindBuffer(GL_ARRAY_BUFFER, header->vbo);
+	glVertexPointer(3, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)posOff);
+	if(useCol)
+		glColorPointer(4, GL_UNSIGNED_BYTE, (GLsizei)stride, (const GLvoid*)(size_t)colOff);
+	if(hasTex)
+		glTexCoordPointer(2, GL_FLOAT, (GLsizei)stride, (const GLvoid*)(size_t)texOff);
+	glBindBuffer(GL_ARRAY_BUFFER, header->skbo);
+	glWeightPointerARB(4, GL_FLOAT, 16, (const GLvoid*)0);
+	glMatrixIndexPointerARB(4, GL_UNSIGNED_BYTE, 4, (const GLvoid*)(size_t)(n*16));
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, header->ibo);
+
+	InstanceData *inst = header->inst;
+	Texture *lastTex = (Texture*)1;	// sentinel != any texture, incl. nil
+	uint32 lastMat = 0;
+	bool haveMat = false;
+	int32 lastBlend = -1;
+	for(int32 k = header->numMeshes; k > 0; k--, inst++){
+		Material *m = inst->material;
+		uint32 mc = materialPackedRGBA(flags, m->color);
+		if(!useCol && (!haveMat || mc != lastMat)){
+			setMaterial(flags, m->color, m->surfaceProps);
+			lastMat = mc;
+			haveMat = true;
+		}
+		if(m->texture != lastTex){
+			setTexture(0, m->texture);
+			lastTex = m->texture;
+			texUniqRecordTex(m->texture);
+		}
+		int32 blend = meshNeedsBlend(inst, m) ? 1 : 0;
+		if(blend != lastBlend){
+			setBlendEnabled(blend);
+			lastBlend = blend;
+		}
+		drawIndexedChunksVbo(header->primType, inst->offset, (int32)inst->numIndex);
+		if(prof)
+			miniRenderStats.cur.drawCalls++;
+	}
+
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	glDisableClientState(GL_WEIGHT_ARRAY_ARB);
+	glDisableClientState(GL_MATRIX_INDEX_ARRAY_ARB);
+	glDisable(GL_MATRIX_PALETTE_ARB);
+	glDisable(GL_VERTEX_BLEND_ARB);
+	return true;
+}
+
+static void skinRenderCBImpl(Atomic *atomic, InstanceDataHeader *header);
+
 static void
 skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
+{
+	skinRenderCBImpl(atomic, header);
+}
+
+static void
+skinRenderCBImpl(Atomic *atomic, InstanceDataHeader *header)
 {
 	Geometry *geo = atomic->geometry;
 	uint32 flags = geo->flags;
@@ -1668,6 +2210,15 @@ skinRenderCB(Atomic *atomic, InstanceDataHeader *header)
 
 	applyCameraMatrices();
 	setWorldMatrix(atomic->getFrame()->getLTM());
+
+	// MiniGL blends the vertices itself (GL_ARB_matrix_palette) when it can.
+	if(doSkin && rwminiGetOptions()->vertexArrays && arrayGeometryFits(header) &&
+	   miniDrawSkinGpu(atomic, header, skin, skinMats, nBones, flags, stride, posOff, colOff,
+	                   texOff, needsColor && hasCol, hasTex, prof)){
+		if(prof)
+			miniRenderStats.cur.skinUs += rwminiHostMicros() - t0;
+		return;
+	}
 
 	// Skinned array path: when skin data is present the CPU 4-weight blend
 	// is unchanged, but the result goes into a scratch position array submitted
@@ -1918,10 +2469,27 @@ matfxEnsureScratch(uint32 n)
 	return matfxUV != nil && matfxCol != nil;
 }
 
-// NOTE: the modulated colour is read from the interleaved slot (vb + colOff),
-// which defaultRenderCBImpl fills on its CPU lighting path.
+// Whether the env pass can be lit by MiniGL (RwMiniOptions::gpuMatfx): LIGHT
+// geometry, not prelit, with normals and a world. The lights are gathered in
+// world space, as miniDrawGpuLit gathers them.
+static bool
+matfxGpuLights(Atomic *atomic, MiniLightState *ls)
+{
+	Geometry *geo = atomic->geometry;
+
+	if(!rwminiGetOptions()->gpuMatfx || !geoNeedsLitColor(geo->flags) ||
+	   (geo->flags & Geometry::PRELIT) ||
+	   geo->morphTargets == nil || geo->morphTargets[0].normals == nil)
+		return false;
+	return gatherMiniLights(atomic, true, false, ls);
+}
+
+// NOTE: on the CPU (gpuLs nil) the modulated colour is read from the
+// interleaved slot (vb + colOff), which defaultRenderCBImpl fills on its CPU
+// lighting path. With gpuLs MiniGL lights the pass itself: the material is
+// what the slot held (lit x packed material) times matColor x coefficient.
 static void
-matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
+matfxEnvPass(Atomic *atomic, InstanceDataHeader *header, const MiniLightState *gpuLs)
 {
 	if(!rwminiGetOptions()->matfx)
 		return;
@@ -1966,6 +2534,14 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 
 	applyCameraMatrices();
 	setWorldMatrix(atomic->getFrame()->getLTM());
+	if(gpuLs){
+		if(!miniApplyGpuLights(gpuLs, atomic->getFrame()->getLTM()))
+			return;
+		setWorldMatrix(atomic->getFrame()->getLTM());
+		glEnable(GL_LIGHTING);
+		gpuLightModelAmbient(gpuLs->ambR, gpuLs->ambG, gpuLs->ambB);
+		gpuEmission(0.0f, 0.0f, 0.0f);
+	}
 
 	// Additive env contribution over the already-drawn base pass. Depth state is
 	// left as the base pass set it (env depth == base depth); only blending
@@ -1990,9 +2566,13 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 	// native interleaved buffer, so it is never a direct-fetch draw.
 	miniSetDirectArrays(0);
 	if(useArrays){
-		miniSetClientArrays(1, 1, 1);
+		miniSetClientArrays(1, gpuLs == nil, 1);
 		glVertexPointer(3, GL_FLOAT, (GLsizei)stride, vb + posOff);
-		glColorPointer(4, GL_UNSIGNED_BYTE, 0, matfxCol);
+		if(gpuLs){
+			glEnableClientState(GL_NORMAL_ARRAY);
+			glNormalPointer(GL_FLOAT, 0, normals);
+		}else
+			glColorPointer(4, GL_UNSIGNED_BYTE, 0, matfxCol);
 		glTexCoordPointer(2, GL_FLOAT, 0, matfxUV);
 	}else{
 		miniSetClientArrays(0, 0, 0);
@@ -2049,6 +2629,14 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 		float fr = (mat->color.red  * (1.0f/255.0f)) * k;
 		float fg = (mat->color.green* (1.0f/255.0f)) * k;
 		float fb = (mat->color.blue * (1.0f/255.0f)) * k;
+		if(gpuLs){
+			uint32 mp = materialPackedRGBA(geo->flags, mat->color);
+			GLfloat c[4] = { (GLfloat)(mp >> 24) / 255.0f * fr,
+			                 (GLfloat)((mp >> 16) & 0xFF) / 255.0f * fg,
+			                 (GLfloat)((mp >> 8) & 0xFF) / 255.0f * fb,
+			                 (GLfloat)(mp & 0xFF) / 255.0f };
+			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE, c);
+		}
 
 		const uint16 *idx = (uint16*)header->indexBuffer + inst->offset/2;
 		int32 numIndex = (int32)inst->numIndex;
@@ -2066,7 +2654,16 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 				vEnd = header->totalNumVertex;
 			const float mrx = m.right.x, mux = m.up.x, maxx = m.at.x;
 			const float mry = m.right.y, muy = m.up.y, may = m.at.y;
-			if(hasCol){
+			if(gpuLs){
+				float *uv = matfxUV + vStart*2;
+				for(uint32 vi = vStart; vi < vEnd; vi++, uv += 2){
+					V3d on = normals[vi];
+					float vx = on.x*mrx + on.y*mux + on.z*maxx;
+					float vy = on.x*mry + on.y*muy + on.z*may;
+					uv[0] = 0.5f + sx*vx;
+					uv[1] = 0.5f + 0.5f*vy;
+				}
+			}else if(hasCol){
 				const uint8 *cSrc = directLitCol
 					? (const uint8*)(atomic->litColors + vStart)
 					: (vb + vStart*stride + colOff);
@@ -2102,7 +2699,7 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 			else
 				drawIndexedChunks(header->primType, idx, numIndex);
 		}else{
-			if(!hasCol)
+			if(!hasCol && !gpuLs)
 				glColor4f(fr, fg, fb, 1.0f);
 			bool isStrip = header->primType == GL_TRIANGLE_STRIP;
 			for(int32 first = 0; first < numIndex; ){
@@ -2118,7 +2715,9 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 					float vy = on.x*m.right.y + on.y*m.up.y + on.z*m.at.y;
 					float u = flipU ? (0.5f - 0.5f*vx) : (0.5f + 0.5f*vx);
 					float v = 0.5f + 0.5f*vy;
-					if(hasCol){
+					if(gpuLs)
+						glNormal3f(on.x, on.y, on.z);
+					else if(hasCol){
 						const uint8 *c = vb + vi*stride + colOff;
 						glColor4ub((uint8)(c[0]*fr), (uint8)(c[1]*fg), (uint8)(c[2]*fb), c[3]);
 					}
@@ -2139,6 +2738,12 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 			miniRenderStats.cur.drawCalls++;
 	}
 
+	if(gpuLs){
+		if(useArrays)
+			glDisableClientState(GL_NORMAL_ARRAY);
+		glDisable(GL_LIGHTING);
+	}
+
 	// Restore the blend state the engine expects (opaque default). Depth state
 	// was never touched.
 	setRenderState(SRCBLEND, (void*)BLENDSRCALPHA);
@@ -2149,10 +2754,13 @@ matfxEnvPass(Atomic *atomic, InstanceDataHeader *header)
 void
 matfxRenderCB(Atomic *atomic, InstanceDataHeader *header)
 {
-	// The env pass below reads the CPU-lit colour from the interleaved slot
-	// (vb + colOff), so draw the base pass normally to fill it.
-	defaultRenderCBImpl(atomic, header);
-	matfxEnvPass(atomic, header);
+	// The CPU env pass reads the CPU-lit colour from the interleaved slot
+	// (vb + colOff), which only the CPU base pass fills. A GPU-lit env pass
+	// reads nothing back, so then the base pass may be GPU-lit too.
+	MiniLightState ls;
+	bool gpu = matfxGpuLights(atomic, &ls);
+	defaultRenderCBImpl(atomic, header, gpu);
+	matfxEnvPass(atomic, header, gpu ? &ls : nil);
 }
 
 ObjPipeline*

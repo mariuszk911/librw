@@ -93,6 +93,7 @@ static const RwMiniOptions miniOptionDefaults = {
 	0,	/* directFetch */
 	2500,	/* lockWinMaxVerts */
 	1,	/* hwDxt */
+	1,	/* gpuMatfx */
 };
 
 static RwMiniOptions miniOptions = miniOptionDefaults;
